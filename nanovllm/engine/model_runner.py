@@ -141,6 +141,7 @@ class ModelRunner:
                 if config.kv_cache_dtype == "int8":
                     module.k_scale = self.kv_scale[0, layer_id]
                     module.v_scale = self.kv_scale[1, layer_id]
+                    module.kv_backend = config.kv_attn_backend
                 layer_id += 1
 
     def prepare_block_tables(self, seqs: list[Sequence]):

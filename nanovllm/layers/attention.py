@@ -5,6 +5,7 @@ import triton.language as tl
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
 from nanovllm.utils.context import get_context
+from nanovllm.layers.int8_attn import int8_paged_attention_decode
 
 
 @triton.jit
@@ -97,6 +98,7 @@ class Attention(nn.Module):
         self.num_kv_heads = num_kv_heads
         self.k_cache = self.v_cache = torch.tensor([])
         self.k_scale = self.v_scale = torch.tensor([])
+        self.kv_backend = "materialize"
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
@@ -108,6 +110,12 @@ class Attention(nn.Module):
                                            max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
                                            max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
                                            softmax_scale=self.scale, causal=True)
+            elif not context.is_prefill and self.kv_backend == "triton":
+                # v2:融合反量化的 decode attention(无需 materialize)
+                return int8_paged_attention_decode(
+                    q, k_cache, v_cache, self.k_scale, self.v_scale,
+                    context.block_tables, context.context_lens,
+                    self.scale, k_cache.size(1))
             else:    # 从 int8 cache 反量化读(model_runner 已把全层共享的 gather 索引放进 context)
                 H = self.num_kv_heads
                 HD_total = H * self.head_dim
