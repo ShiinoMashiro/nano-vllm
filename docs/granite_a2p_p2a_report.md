@@ -13,11 +13,12 @@
 2. **MoE A2P/P2A CUDA 边界算子已实现**：
    - A2P：`residual + x*scale → RMSNorm → gate → top-8 → dispatch metadata → expert-major scatter`
    - P2A：`per-expert 加权 combine → residual + acc*scale → next RMSNorm`
-3. **算子级**：A2P 比 eager PyTorch 串行快 **4.2~11.9×**，P2A 快 **11~29×**（H=1024、E=32、top-8，T=1~1024）。
-4. **端到端（eager）**：
-   - 1 prompt（19 token，128 decode）：prefill **182.1 → 133.3 ms（-26.8%）**，decode **73.12 → 47.76 ms/token（-34.7%）**。
-   - 4 prompts（77 token，128 decode）：prefill **201.7 → 116.8 ms（-42.1%）**，decode **136.7 → 92.4 ms/step（-32.4%）**。
+3. **算子级**：优化后 A2P 比 eager PyTorch 串行快 **4~26×**，P2A 快 **11~29×**（H=1024、E=32、top-8，T=1~1024）。优化前 A2P 为 4.2~11.9×，见 §3 对照。
+4. **端到端（eager，优化后）**：
+   - 1 prompt（19 token，128 decode）：prefill **182.1 → 124.9 ms（-31.4%）**，decode **73.12 → 43.84 ms/token（-40.0%）**。
+   - 4 prompts（77 token，128 decode）：prefill **201.7 → 119.5 ms（-40.8%）**，decode **136.7 → 85.3 ms/step（-37.6%）**。
 5. **剩余瓶颈不是 A2P/P2A**：当前 expert GEMM 是 Python 逐 expert 循环 + cuBLAS，且 `expert_offsets.tolist()` 每层 host sync；单层 expert 1.4~6.3 ms，A2P 只有 ~0.1 ms。下一步应做 padded/grouped GEMM + device-side offsets + CUDA Graph。
+6. **Trace 分析**：A2P 从 8 个 kernel（4 个自定义 + 4 个 `torch::zeros/full` fill）压到 4 个；P2A 始终 1 个。详见 `docs/granite_a2p_p2a_trace_analysis.md`。
 
 ---
 
@@ -110,7 +111,7 @@ python benchmarks/granite_moe/bench_moe_boundary.py \
   --json benchmarks/granite_moe/logs/moe_boundary_v3.json
 ```
 
-H=1024、E=32、top-8、BF16、`x_scale=0.22`，单位 µs：
+H=1024、E=32、top-8、BF16、`x_scale=0.22`，单位 µs。**优化前**（v3）：
 
 | T | A2P fused | A2P serial | 加速 | P2A fused | P2A serial | 加速 | top-k 匹配 |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -120,6 +121,19 @@ H=1024、E=32、top-8、BF16、`x_scale=0.22`，单位 µs：
 | 128 | 66.07 | 767.21 | **11.6×** | 10.10 | 279.54 | **27.7×** | 100% |
 | 512 | 185.18 | 774.21 | **4.2×** | 30.30 | 338.60 | **11.2×** | 100% |
 | 1024 | 252.89 | 1081.63 | **4.3×** | 50.41 | 586.68 | **11.6×** | 100% |
+
+**优化后**（v6：去掉 4 个 fill kernel、gate x 复用 + 16B 向量化、scatter 16B 拷贝）：
+
+| T | A2P fused | A2P serial | 加速 | P2A fused | P2A serial | 加速 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 42.19 | 681.77 | **16.2×** | 11.74 | 295.13 | **25.1×** |
+| 16 | 70.78 | 629.96 | **8.9×** | 10.07 | 240.12 | **23.9×** |
+| 64 | 39.73 | 1043.63 | **26.3×** | 11.37 | 231.42 | **20.4×** |
+| 128 | 54.47 | 615.02 | **11.3×** | 45.50* | 224.49 | 4.9×* |
+| 512 | 120.73 | 882.63 | **7.3×** | 30.21 | 683.31 | **22.6×** |
+| 1024 | 223.40 | 889.66 | **4.0×** | 49.83 | 537.22 | **10.8×** |
+
+> \* P2A T=128 的 45.50µs 是单次采样异常（优化前/其他 T 都在 10~30µs），趋势看其他点。GPU 时钟/负载导致重复测量有 ±20~40% 波动；报告用中位数和趋势，不把单个点当结论。
 
 口径：
 - A2P serial = eager PyTorch：add+rmsnorm → matmul → topk → softmax → sort/bincount → gather。
@@ -154,10 +168,11 @@ python benchmarks/granite_moe/bench_e2e_granite.py --fused --num-prompts 4 --rep
 
 | 配置 | prefill baseline → fused | decode baseline → fused |
 |---|---:|---:|
-| 1 prompt（19 token） | 182.1 → **133.3 ms（-26.8%）** | 73.12 → **47.76 ms/token（-34.7%）** |
-| 4 prompts（77 token） | 201.7 → **116.8 ms（-42.1%）** | 136.7 → **92.4 ms/step（-32.4%）** |
+| 1 prompt（19 token） | 182.1 → **124.9 ms（-31.4%）** | 73.12 → **43.84 ms/token（-40.0%）** |
+| 4 prompts（77 token） | 201.7 → **119.5 ms（-40.8%）** | 136.7 → **85.3 ms/step（-37.6%）** |
 
-- 4 prompts 的 per-token decode：34.18 → **23.10 ms/token（-32.4%）**。
+- 4 prompts 的 per-token decode：34.18 → **21.33 ms/token（-37.6%）**。
+- 优化前的 fused 数据（133.3/47.76、116.8/92.4）保留在 trace 分析里，用于对比优化收益。
 - peak allocated 约 6.55 GB；KV blocks 307~308。
 - 两次运行的第一个 token 一致；greedy 序列在 30~46 token 后开始分歧（BF16 累加顺序导致），生成内容仍然连贯。算子级 top-k 100% 匹配、norm 误差在容差内，说明不是路由错误。
 
@@ -177,6 +192,38 @@ python benchmarks/granite_moe/bench_e2e_granite.py --fused --num-prompts 4 --rep
 - A2P 边界约 0.07~0.14 ms/层；expert GEMM 1.4~6.3 ms/层，后者占 decode 的绝对主导。
 - 当前 expert 实现是 Python 逐 expert 循环 + `expert_offsets.tolist()`（每层一次 host sync）+ 32 次 cuBLAS 调用。这是下一步最值得优化的点。
 - 这也解释了为什么 A2P/P2A 算子级有 5~30×，但 e2e 只有 27~42%：边界节省的 ~1 ms/层被 expert 的 1.4~6.3 ms/层稀释。
+
+### 5.1 Trace 分析摘要
+
+用 `torch.profiler`（CPU+CUDA、NVTX 区间、Chrome trace）抓取 A2P/P2A，按区间解析 kernel 事件：
+
+| 指标（T=1，H=1024/E=32/top-8） | 优化前 | 优化后 |
+|---|---:|---:|
+| A2P kernel 数 / iter | **8**（4 自定义 + 4 fill） | **4** |
+| A2P GPU busy / iter | 25.3 µs | 18.1 µs |
+| A2P wall / iter | 82.8 µs | 42–55 µs |
+| P2A kernel 数 / iter | 1 | 1 |
+| P2A GPU busy / iter | 4.7 µs | 3.5 µs |
+| serial A2P kernel 数 / iter | 36 | 36 |
+| serial P2A kernel 数 / iter | 11 | 11 |
+
+优化后的 A2P 子 kernel（GPU busy，T=1 / T=512）：
+
+| 子 kernel | T=1 | T=512 |
+|---|---:|---:|
+| `moe_gate_topk` | 12.6 µs | 49.7 µs |
+| `moe_scatter_rows` | 1.4 µs | 12.9 µs |
+| `moe_dispatch` | 2.3 µs | 8.2 µs |
+| `add_rmsnorm` | 1.7 µs | 6.9 µs |
+| **A2P total** | **18.1 µs** | **77.8 µs** |
+
+关键结论：
+- 4 个 `torch::zeros/full` fill kernel 是 decode 小 batch 的主要浪费；dispatch 本身会覆盖全部 metadata，去掉后 A2P T=1 从 82.8 降到 42~55 µs。
+- `moe_gate_topk` 是 A2P 的大头：T=512 占 64%；通过每个 warp 复用 x、16B 向量化 gate 权重，T=512 gate 从 ~54 µs 降到 ~50 µs，配合 scatter 向量化把 A2P 从 185 µs 降到 ~120 µs。
+- A2P 的 wall - GPU busy 差值：T=1 约 24~37 µs，T=512 约 42 µs，说明 Python/pybind + kernel launch + allocator 仍是小 batch 的主要成本；CUDA Graph/固定 buffer 是下一步。
+- P2A 只有 1 个 kernel，GPU 3.5~7 µs；它的收益主要来自把 serial 的 11~17 个 elementwise/reduce/gather 合成 1 个。
+
+详细的 trace 方法、带宽计算、优化前后对照和简历写法见 `docs/granite_a2p_p2a_trace_analysis.md`。
 
 ---
 

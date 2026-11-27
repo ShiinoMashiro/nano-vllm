@@ -26,7 +26,21 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
   return v;
 }
 
-__global__ void moe_gate_topk_kernel(
+__device__ __forceinline__ void load_bf16x8_to_float8(
+    const __nv_bfloat16* p, float (&out)[8]) {
+  const float4 raw = *reinterpret_cast<const float4*>(p);
+  const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f = __bfloat1622float2(pairs[i]);
+    out[2 * i] = f.x;
+    out[2 * i + 1] = f.y;
+  }
+}
+
+// Fast path for E <= 32: 8 warps, 4 experts per warp. Each lane loads 8 bf16
+// of x once per chunk and reuses it across the 4 experts of its warp.
+__global__ void moe_gate_topk_kernel_vec(
     const __nv_bfloat16* __restrict__ x,       // [T, H]
     const __nv_bfloat16* __restrict__ gate_w,  // [E, H]
     int* __restrict__ topk_ids,                // [T, K]
@@ -50,16 +64,39 @@ __global__ void moe_gate_topk_kernel(
   __shared__ float logits[kMaxExperts];
   const int lane = tid & 31;
   const int warp = tid >> 5;
-  const int num_warps = kBlock / 32;
 
-  for (int e = warp; e < num_experts; e += num_warps) {
-    float acc = 0.0f;
-    for (int h = lane; h < hidden; h += 32) {
-      acc += __bfloat162float(x[t * hidden + h]) *
-             __bfloat162float(gate_w[e * hidden + h]);
+  float acc[4][8];
+#pragma unroll
+  for (int l = 0; l < 4; ++l) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[l][j] = 0.0f;
+  }
+
+  for (int base = lane * 8; base < hidden; base += 32 * 8) {
+    float xv[8];
+    load_bf16x8_to_float8(x + t * hidden + base, xv);
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const int e = warp + l * 8;
+      if (e < num_experts) {
+        float wv[8];
+        load_bf16x8_to_float8(gate_w + e * hidden + base, wv);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[l][j] += xv[j] * wv[j];
+      }
     }
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) logits[e] = acc;
+  }
+
+#pragma unroll
+  for (int l = 0; l < 4; ++l) {
+    const int e = warp + l * 8;
+    if (e < num_experts) {
+      float v = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) v += acc[l][j];
+      v = warp_reduce_sum(v);
+      if (lane == 0) logits[e] = v;
+    }
   }
   __syncthreads();
 
@@ -168,8 +205,9 @@ __global__ void moe_scatter_rows_kernel(
   if (t >= valid_tokens) return;
   const __nv_bfloat16* src = x + static_cast<int64_t>(t) * hidden;
   __nv_bfloat16* dst = out + static_cast<int64_t>(slot) * hidden;
-  for (int h = threadIdx.x; h < hidden; h += blockDim.x) {
-    dst[h] = src[h];
+  // 16-byte vector copy: 8 bf16 per thread per iteration.
+  for (int h = threadIdx.x * 8; h < hidden; h += blockDim.x * 8) {
+    *reinterpret_cast<float4*>(dst + h) = *reinterpret_cast<const float4*>(src + h);
   }
 }
 
@@ -262,14 +300,15 @@ std::vector<torch::Tensor> moe_gate_topk(
   TORCH_CHECK(x.dim() == 2 && gate_w.dim() == 2, "x/gate_w must be 2D");
   TORCH_CHECK(x.size(1) == gate_w.size(1), "hidden mismatch");
   const int64_t num_experts = gate_w.size(0);
-  TORCH_CHECK(num_experts <= kMaxExperts, "too many experts");
+  TORCH_CHECK(num_experts <= 32, "optimized gate kernel supports <= 32 experts");
+  TORCH_CHECK(x.size(1) % 8 == 0, "hidden must be divisible by 8");
   TORCH_CHECK(topk > 0 && topk <= num_experts, "bad topk");
 
   const int64_t tokens = x.size(0);
   auto topk_ids = torch::empty({tokens, topk}, x.options().dtype(torch::kInt32));
   auto topk_weights = torch::empty({tokens, topk}, x.options().dtype(torch::kFloat32));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  moe_gate_topk_kernel<<<tokens, kBlock, 0, stream>>>(
+  moe_gate_topk_kernel_vec<<<tokens, kBlock, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
       reinterpret_cast<const __nv_bfloat16*>(gate_w.data_ptr()),
       topk_ids.data_ptr<int>(),
@@ -297,13 +336,15 @@ std::vector<torch::Tensor> moe_dispatch(
   const int64_t tokens = topk_ids.size(0);
   const int64_t topk = topk_ids.size(1);
   auto opts_i = topk_ids.options();
-  auto expert_offsets = torch::zeros({num_experts + 1}, opts_i);
-  auto num_tokens_per_expert = torch::zeros({num_experts}, opts_i);
-  auto token_slot_map = torch::full({tokens, topk}, -1, opts_i);
+  // moe_dispatch_kernel writes every element of these tensors, including
+  // token_slot_map[i] = -1 for invalid slots. Avoid four extra fill kernels.
+  auto expert_offsets = torch::empty({num_experts + 1}, opts_i);
+  auto num_tokens_per_expert = torch::empty({num_experts}, opts_i);
+  auto token_slot_map = torch::empty({tokens, topk}, opts_i);
   auto sorted_token_ids = torch::empty({tokens * topk}, opts_i);
   auto sorted_expert_ids = torch::empty({tokens * topk}, opts_i);
   auto sorted_weights = torch::empty({tokens * topk}, topk_weights.options());
-  auto total_slots = torch::zeros({1}, opts_i);
+  auto total_slots = torch::empty({1}, opts_i);
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   moe_dispatch_kernel<<<1, kBlock, 0, stream>>>(
@@ -336,6 +377,7 @@ torch::Tensor moe_scatter_rows(
   const int64_t hidden = x.size(1);
   const int64_t topk = token_slot_map.size(1);
   TORCH_CHECK(token_slot_map.size(0) == tokens, "slot map shape mismatch");
+  TORCH_CHECK(hidden % 8 == 0, "hidden must be divisible by 8");
   auto out = torch::empty({tokens * topk, hidden}, x.options());
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   moe_scatter_rows_kernel<<<tokens * topk, kBlock, 0, stream>>>(
