@@ -1,5 +1,10 @@
+import os
 import torch
 from torch import nn
+
+_USE_CUDA_A2P = os.getenv("NANOVLLM_CUDA_A2P", "0") == "1"
+if _USE_CUDA_A2P:
+    from a2p_p2a.dense_ops import a2p_dense
 
 
 class RMSNorm(nn.Module):
@@ -46,5 +51,7 @@ class RMSNorm(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             return self.rms_forward(x)
+        elif _USE_CUDA_A2P:
+            return a2p_dense(x, residual, self.weight, self.eps)
         else:
             return self.add_rms_forward(x, residual)
