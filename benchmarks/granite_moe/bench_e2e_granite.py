@@ -22,9 +22,6 @@ parser.add_argument("--gpu-mem", type=float, default=0.9)
 parser.add_argument("--json", default="")
 args = parser.parse_args()
 
-if args.fused and args.graph:
-    raise SystemExit("fused + CUDA graph is not supported yet (host-side expert offsets)")
-
 os.environ["NANOVLLM_MOE_A2P"] = "1" if args.fused else "0"
 
 import torch  # noqa: E402

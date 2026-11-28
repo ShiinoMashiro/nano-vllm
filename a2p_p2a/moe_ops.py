@@ -99,8 +99,9 @@ def p2a_moe(
     next_norm_w: torch.Tensor,
     x_scale: float = 1.0,
     eps: float = 1e-6,
+    shared_out: torch.Tensor | None = None,
 ):
-    """Fused MoE P2A: weighted combine + residual + next RMSNorm."""
+    """Fused MoE P2A: weighted combine + optional shared + residual + next RMSNorm."""
     return tuple(
         _ext.p2a_combine(
             expert_out,
@@ -111,5 +112,16 @@ def p2a_moe(
             int(plan.valid_tokens),
             float(eps),
             float(x_scale),
+            shared_out,
         )
     )
+
+
+def pad_experts(expert_input: torch.Tensor, expert_offsets: torch.Tensor, num_experts: int, cap: int):
+    """Expert-major [T*K,H] -> padded [E,cap,H] (zero padding). No host sync."""
+    return _ext.moe_pad_experts(expert_input, expert_offsets, int(num_experts), int(cap))
+
+
+def unpad_experts(padded: torch.Tensor, expert_offsets: torch.Tensor, num_experts: int, cap: int, num_rows: int):
+    """Padded [E,cap,H] -> expert-major [T*K,H]. No host sync."""
+    return _ext.moe_unpad_experts(padded, expert_offsets, int(num_experts), int(cap), int(num_rows))

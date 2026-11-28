@@ -12,8 +12,9 @@ from nanovllm.layers.rotary_embedding import get_rope
 from nanovllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
 
 _USE_MOE_A2P = os.getenv("NANOVLLM_MOE_A2P", "0") == "1"
+_USE_EXPERT_LOOP = os.getenv("NANOVLLM_EXPERT_LOOP", "0") == "1"
 if _USE_MOE_A2P:
-    from a2p_p2a.moe_ops import a2p_moe, p2a_moe
+    from a2p_p2a.moe_ops import a2p_moe, p2a_moe, pad_experts, unpad_experts
 
 
 class GraniteMoeAttention(nn.Module):
@@ -154,6 +155,28 @@ class GraniteMoe(nn.Module):
             out[start:end] = F.linear(h, self.output_linear.weight[e])
         return out
 
+    def experts_forward_padded(self, plan, cap: int | None = None) -> torch.Tensor:
+        """Padded batched expert GEMM, no host sync for small decode batches.
+
+        The expert-major rows are copied into [E, cap, H], one bmm runs all
+        experts, then rows are copied back to slot-major. For T<=8 (decode
+        graph buckets) cap=T*topk is a fixed upper bound, so this path can be
+        captured by CUDA Graph; for larger T we use the actual max count.
+        """
+        rows, hidden = plan.expert_input.shape
+        T = rows // self.top_k
+        if cap is None:
+            if T <= 8:
+                cap = T * self.top_k
+            else:
+                counts = plan.expert_offsets[1:] - plan.expert_offsets[:-1]
+                cap = max(int(counts.max().item()), 1) if counts.numel() else 1
+        padded = pad_experts(plan.expert_input, plan.expert_offsets, self.num_experts, cap)
+        h = torch.bmm(padded, self.input_linear.weight.transpose(1, 2))
+        h = self.act_fn(h[..., : self.intermediate_size]) * h[..., self.intermediate_size :]
+        out_pad = torch.bmm(h, self.output_linear.weight.transpose(1, 2))
+        return unpad_experts(out_pad, plan.expert_offsets, self.num_experts, cap, rows)
+
 
 class GraniteMoeDecoderLayer(nn.Module):
 
@@ -221,7 +244,11 @@ class GraniteMoeModel(nn.Module):
                 x_scale=layer.residual_multiplier,
                 eps=self.rms_norm_eps,
             )
-            expert_out = moe.experts_forward_plan(plan)
+            expert_out = (
+                moe.experts_forward_plan(plan)
+                if _USE_EXPERT_LOOP
+                else moe.experts_forward_padded(plan)
+            )
             next_norm_w = (
                 self.layers[i + 1].input_layernorm.weight
                 if i + 1 < num_layers

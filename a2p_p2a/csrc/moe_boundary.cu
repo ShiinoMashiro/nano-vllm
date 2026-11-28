@@ -8,6 +8,7 @@
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/util/Optional.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cmath>
@@ -211,6 +212,42 @@ __global__ void moe_scatter_rows_kernel(
   }
 }
 
+__global__ void moe_pad_experts_kernel(
+    const __nv_bfloat16* __restrict__ expert_input,  // [T*K, H] expert-major
+    const int* __restrict__ expert_offsets,          // [E+1]
+    __nv_bfloat16* __restrict__ padded,              // [E, cap, H], zeroed
+    int cap,
+    int hidden) {
+  const int e = blockIdx.x;
+  const int start = expert_offsets[e];
+  const int n = expert_offsets[e + 1] - start;
+  for (int r = 0; r < cap && r < n; ++r) {
+    const __nv_bfloat16* src = expert_input + static_cast<int64_t>(start + r) * hidden;
+    __nv_bfloat16* dst = padded + (static_cast<int64_t>(e) * cap + r) * hidden;
+    for (int h = threadIdx.x * 8; h < hidden; h += blockDim.x * 8) {
+      *reinterpret_cast<float4*>(dst + h) = *reinterpret_cast<const float4*>(src + h);
+    }
+  }
+}
+
+__global__ void moe_unpad_experts_kernel(
+    const __nv_bfloat16* __restrict__ padded,        // [E, cap, H]
+    const int* __restrict__ expert_offsets,          // [E+1]
+    __nv_bfloat16* __restrict__ expert_output,       // [T*K, H]
+    int cap,
+    int hidden) {
+  const int e = blockIdx.x;
+  const int start = expert_offsets[e];
+  const int n = expert_offsets[e + 1] - start;
+  for (int r = 0; r < n; ++r) {
+    const __nv_bfloat16* src = padded + (static_cast<int64_t>(e) * cap + r) * hidden;
+    __nv_bfloat16* dst = expert_output + static_cast<int64_t>(start + r) * hidden;
+    for (int h = threadIdx.x * 8; h < hidden; h += blockDim.x * 8) {
+      *reinterpret_cast<float4*>(dst + h) = *reinterpret_cast<const float4*>(src + h);
+    }
+  }
+}
+
 template <int ITERS>
 __global__ void p2a_combine_kernel(
     const __nv_bfloat16* __restrict__ expert_out,  // [T*K, H]
@@ -218,6 +255,7 @@ __global__ void p2a_combine_kernel(
     const float* __restrict__ topk_weights,        // [T, K]
     const __nv_bfloat16* __restrict__ residual,    // [T, H]
     const __nv_bfloat16* __restrict__ next_norm_w, // [H]
+    const __nv_bfloat16* __restrict__ shared_out,  // [T, H] or nullptr
     __nv_bfloat16* __restrict__ normed,            // [T, H]
     __nv_bfloat16* __restrict__ residual_out,      // [T, H]
     int valid_tokens,
@@ -253,6 +291,9 @@ __global__ void p2a_combine_kernel(
           acc += topk_weights[t * topk + k] *
                  __bfloat162float(expert_out[static_cast<int64_t>(slot) * hidden + h]);
         }
+      }
+      if (shared_out != nullptr) {
+        acc += __bfloat162float(shared_out[t * hidden + h]);
       }
       const float s = __bfloat162float(residual[t * hidden + h]) + acc * x_scale;
       s_local[it] = s;
@@ -392,6 +433,58 @@ torch::Tensor moe_scatter_rows(
   return out;
 }
 
+torch::Tensor moe_pad_experts(
+    torch::Tensor expert_input,
+    torch::Tensor expert_offsets,
+    int64_t num_experts,
+    int64_t cap) {
+  TORCH_CHECK(expert_input.is_cuda() && expert_offsets.is_cuda(), "inputs must be CUDA");
+  TORCH_CHECK(expert_input.scalar_type() == torch::kBFloat16, "expert_input must be bf16");
+  TORCH_CHECK(expert_offsets.scalar_type() == torch::kInt32, "expert_offsets must be int32");
+  TORCH_CHECK(expert_input.is_contiguous() && expert_offsets.is_contiguous(),
+              "inputs must be contiguous");
+  TORCH_CHECK(expert_offsets.numel() == num_experts + 1, "offset shape mismatch");
+  TORCH_CHECK(cap > 0, "cap must be positive");
+  const int64_t hidden = expert_input.size(1);
+  TORCH_CHECK(hidden % 8 == 0, "hidden must be divisible by 8");
+  auto padded = torch::zeros({num_experts, cap, hidden}, expert_input.options());
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  moe_pad_experts_kernel<<<num_experts, kBlock, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(expert_input.data_ptr()),
+      expert_offsets.data_ptr<int>(),
+      reinterpret_cast<__nv_bfloat16*>(padded.data_ptr()),
+      static_cast<int>(cap),
+      static_cast<int>(hidden));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return padded;
+}
+
+torch::Tensor moe_unpad_experts(
+    torch::Tensor padded,
+    torch::Tensor expert_offsets,
+    int64_t num_experts,
+    int64_t cap,
+    int64_t num_rows) {
+  TORCH_CHECK(padded.is_cuda() && expert_offsets.is_cuda(), "inputs must be CUDA");
+  TORCH_CHECK(padded.scalar_type() == torch::kBFloat16, "padded must be bf16");
+  TORCH_CHECK(expert_offsets.scalar_type() == torch::kInt32, "expert_offsets must be int32");
+  TORCH_CHECK(padded.is_contiguous() && expert_offsets.is_contiguous(),
+              "inputs must be contiguous");
+  TORCH_CHECK(padded.size(0) == num_experts && padded.size(1) == cap, "padded shape mismatch");
+  const int64_t hidden = padded.size(2);
+  TORCH_CHECK(hidden % 8 == 0, "hidden must be divisible by 8");
+  auto out = torch::empty({num_rows, hidden}, padded.options());
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  moe_unpad_experts_kernel<<<num_experts, kBlock, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(padded.data_ptr()),
+      expert_offsets.data_ptr<int>(),
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+      static_cast<int>(cap),
+      static_cast<int>(hidden));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 std::vector<torch::Tensor> p2a_combine(
     torch::Tensor expert_out,
     torch::Tensor token_slot_map,
@@ -400,7 +493,8 @@ std::vector<torch::Tensor> p2a_combine(
     torch::Tensor next_norm_w,
     int64_t valid_tokens,
     double eps,
-    double x_scale) {
+    double x_scale,
+    c10::optional<torch::Tensor> shared_out = c10::nullopt) {
   TORCH_CHECK(expert_out.is_cuda() && token_slot_map.is_cuda() && topk_weights.is_cuda(),
               "inputs must be CUDA");
   TORCH_CHECK(expert_out.scalar_type() == torch::kBFloat16, "expert_out must be bf16");
@@ -416,6 +510,15 @@ std::vector<torch::Tensor> p2a_combine(
   const int64_t hidden = residual.size(1);
   const int64_t topk = token_slot_map.size(1);
   TORCH_CHECK(hidden <= 2048, "hidden too large");
+  const __nv_bfloat16* shared_ptr = nullptr;
+  if (shared_out.has_value() && shared_out->defined() && shared_out->numel() > 0) {
+    const auto& s = *shared_out;
+    TORCH_CHECK(s.is_cuda() && s.scalar_type() == torch::kBFloat16,
+                "shared_out must be CUDA bf16");
+    TORCH_CHECK(s.is_contiguous(), "shared_out must be contiguous");
+    TORCH_CHECK(s.sizes() == residual.sizes(), "shared_out shape mismatch");
+    shared_ptr = reinterpret_cast<const __nv_bfloat16*>(s.data_ptr());
+  }
   auto normed = torch::empty_like(residual);
   auto residual_out = torch::empty_like(residual);
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -428,6 +531,7 @@ std::vector<torch::Tensor> p2a_combine(
         topk_weights.data_ptr<float>(),
         reinterpret_cast<const __nv_bfloat16*>(residual.data_ptr()),
         reinterpret_cast<const __nv_bfloat16*>(next_norm_w.data_ptr()),
+        shared_ptr,
         reinterpret_cast<__nv_bfloat16*>(normed.data_ptr()),
         reinterpret_cast<__nv_bfloat16*>(residual_out.data_ptr()),
         static_cast<int>(valid_tokens),
@@ -452,5 +556,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_gate_topk", &moe_gate_topk);
   m.def("moe_dispatch", &moe_dispatch);
   m.def("moe_scatter_rows", &moe_scatter_rows);
-  m.def("p2a_combine", &p2a_combine);
+  m.def("moe_pad_experts", &moe_pad_experts);
+  m.def("moe_unpad_experts", &moe_unpad_experts);
+  m.def("p2a_combine", &p2a_combine,
+        pybind11::arg("expert_out"), pybind11::arg("token_slot_map"),
+        pybind11::arg("topk_weights"), pybind11::arg("residual"),
+        pybind11::arg("next_norm_w"), pybind11::arg("valid_tokens"),
+        pybind11::arg("eps"), pybind11::arg("x_scale"),
+        pybind11::arg("shared_out") = pybind11::none());
 }

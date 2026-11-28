@@ -58,7 +58,7 @@ def ref_a2p_moe(x, residual, norm_w, gate_w, topk, x_scale=1.0, eps=1e-6):
     return normed, s.to(x.dtype), plan
 
 
-def ref_p2a_moe(expert_out, plan, residual, next_norm_w, x_scale=1.0, eps=1e-6):
+def ref_p2a_moe(expert_out, plan, residual, next_norm_w, x_scale=1.0, eps=1e-6, shared_out=None):
     """PyTorch reference for MoE P2A using a plan (kernel or reference plan)."""
     tokens, hidden = residual.shape
     topk = plan.token_slot_map.shape[1]
@@ -71,6 +71,8 @@ def ref_p2a_moe(expert_out, plan, residual, next_norm_w, x_scale=1.0, eps=1e-6):
                 plan.topk_weights[mask, k].float().unsqueeze(-1)
                 * expert_out[slot[mask]].float()
             )
+    if shared_out is not None:
+        acc += shared_out.float()
     s = residual.float() + acc * x_scale
     normed = s * torch.rsqrt(s.pow(2).mean(dim=-1, keepdim=True) + eps)
     return (normed * next_norm_w.float()).to(residual.dtype), s.to(residual.dtype)

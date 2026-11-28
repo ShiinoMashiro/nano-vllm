@@ -14,10 +14,14 @@
    - A2P：`residual + x*scale → RMSNorm → gate → top-8 → dispatch metadata → expert-major scatter`
    - P2A：`per-expert 加权 combine → residual + acc*scale → next RMSNorm`
 3. **算子级**：优化后 A2P 比 eager PyTorch 串行快 **4~26×**，P2A 快 **11~29×**（H=1024、E=32、top-8，T=1~1024）。优化前 A2P 为 4.2~11.9×，见 §3 对照。
-4. **端到端（eager，优化后）**：
-   - 1 prompt（19 token，128 decode）：prefill **182.1 → 124.9 ms（-31.4%）**，decode **73.12 → 43.84 ms/token（-40.0%）**。
-   - 4 prompts（77 token，128 decode）：prefill **201.7 → 119.5 ms（-40.8%）**，decode **136.7 → 85.3 ms/step（-37.6%）**。
-5. **剩余瓶颈不是 A2P/P2A**：当前 expert GEMM 是 Python 逐 expert 循环 + cuBLAS，且 `expert_offsets.tolist()` 每层 host sync；单层 expert 1.4~6.3 ms，A2P 只有 ~0.1 ms。下一步应做 padded/grouped GEMM + device-side offsets + CUDA Graph。
+4. **A2P/P2A 边界优化（expert 仍是 loop，历史）**：
+   - 1 prompt：prefill 182.1→124.9ms（-31.4%），decode 73.12→43.84ms/token（-40.0%）。
+   - 4 prompts：prefill 201.7→119.5ms（-40.8%），decode 136.7→85.3ms/step（-37.6%）。
+5. **P0/P1/P2 最新结果（padded expert + CUDA Graph + shared/test）**：
+   - expert GEMM：逐 expert 循环 1.4~6.3ms/层 → padded bmm **0.24~0.49ms/层（6.4~15.5×）**。
+   - b1：prefill **161.1→22.4ms（-86.1%）**，decode **69.96→17.37ms/token（-75.2%，eager）**；CUDA Graph **7.29ms/token（-89.6%）**。
+   - b4：prefill **200.3→21.4ms（-89.3%）**，decode **128.0→17.72ms/step（-86.2%，eager）**；CUDA Graph **7.94ms/step（-93.8%）**。
+   - shared expert 路径 + 20 个 pytest 全过。
 6. **Trace 分析**：A2P 从 8 个 kernel（4 个自定义 + 4 个 `torch::zeros/full` fill）压到 4 个；P2A 始终 1 个。详见 `docs/granite_a2p_p2a_trace_analysis.md`。
 
 ---
@@ -176,6 +180,36 @@ python benchmarks/granite_moe/bench_e2e_granite.py --fused --num-prompts 4 --rep
 - peak allocated 约 6.55 GB；KV blocks 307~308。
 - 两次运行的第一个 token 一致；greedy 序列在 30~46 token 后开始分歧（BF16 累加顺序导致），生成内容仍然连贯。算子级 top-k 100% 匹配、norm 误差在容差内，说明不是路由错误。
 
+### 4.2 P0/P1：padded expert GEMM + CUDA Graph（最新）
+
+expert 后端（单层，T=token 数，µs）：
+
+| T | loop（逐 expert） | padded bmm | 加速 |
+|---:|---:|---:|---:|
+| 1 | 1575.3 | 244.3 | **6.45×** |
+| 4 | 3445.2 | 267.1 | **12.90×** |
+| 8 | 4747.9 | 306.1 | **15.51×** |
+| 16 | 4686.6 | 490.4 | **9.56×** |
+| 64 | 5669.0 | 446.8 | **12.69×** |
+
+端到端（Granite，eager / CUDA Graph，decode 128）：
+
+| 配置 | baseline（loop） | fused eager（padded） | fused graph |
+|---|---:|---:|---:|
+| b1 prefill | 161.1ms | **22.4ms（-86.1%）** | 21.7ms |
+| b1 decode | 69.96ms/token | **17.37ms/token（-75.2%）** | **7.29ms/token（-89.6%）** |
+| b4 prefill | 200.3ms | **21.4ms（-89.3%）** | 29.5ms* |
+| b4 decode | 128.0ms/step | **17.72ms/step（-86.2%）** | **7.94ms/step（-93.8%）** |
+
+> \* prefill 不走 graph，graph 运行的 prefill 仍是 eager，29.5ms 是单次波动；看 eager 的 21.4ms。
+> 实现：expert-major → `[E, cap, H]` padded → `torch.bmm` → unpad；T≤8 用固定 `cap=T*K`，不做 `.tolist()`，因此 fused decode 可以 CUDA Graph capture/replay。baseline 仍有 `.tolist()`，baseline graph 不支持。
+
+### 4.3 P2：shared expert + pytest
+
+- `p2a_combine` 增加可选 `shared_out`：`acc = Σ w_k * expert_out + shared_out`，再 `residual + acc*x_scale` + RMSNorm。
+- Granite 没有 shared expert，e2e 不走 shared；kernel 路径用随机 `shared_out` 与 reference 对齐。
+- pytest 覆盖：A2P/P2A reference、shared/no-shared、pad/unpad round-trip、invalid token、x_scale 1.0/0.22；**20 passed**。
+
 ---
 
 ## 5. 瓶颈分析：A2P/P2A 已经不是大头
@@ -189,9 +223,10 @@ python benchmarks/granite_moe/bench_e2e_granite.py --fused --num-prompts 4 --rep
 | 16 | 91 | 6040 |
 | 64 | 137 | 6264 |
 
-- A2P 边界约 0.07~0.14 ms/层；expert GEMM 1.4~6.3 ms/层，后者占 decode 的绝对主导。
-- 当前 expert 实现是 Python 逐 expert 循环 + `expert_offsets.tolist()`（每层一次 host sync）+ 32 次 cuBLAS 调用。这是下一步最值得优化的点。
-- 这也解释了为什么 A2P/P2A 算子级有 5~30×，但 e2e 只有 27~42%：边界节省的 ~1 ms/层被 expert 的 1.4~6.3 ms/层稀释。
+- A2P 边界约 0.07~0.14 ms/层；expert 旧实现（Python 逐 expert 循环 + `.tolist()` + 32 次 cuBLAS）1.4~6.3 ms/层，是 decode 的绝对主导。
+- P0 之后 expert 改为 padded bmm，单层降到 0.24~0.49 ms（6.4~15.5×）；A2P/P2A 边界 ~0.1 ms/层，expert 仍是最大单项，但不再是 10× 量级。
+- P1 之后 fused decode 可 CUDA Graph，b1 decode 7.29ms/token、b4 7.94ms/step；剩余成本主要是 attention/KV/采样和 expert 的固定开销。
+- 这也解释了为什么 A2P/P2A 算子级有 5~30×，但只优化边界时 e2e 只有 27~42%：边界节省的 ~1 ms/层被 expert 的 1.4~6.3 ms/层稀释；P0 修掉 expert 后 e2e 才到 -75%~-90%。
 
 ### 5.1 Trace 分析摘要
 
@@ -229,11 +264,11 @@ python benchmarks/granite_moe/bench_e2e_granite.py --fused --num-prompts 4 --rep
 
 ## 6. 限制与未完成
 
-1. **CUDA Graph 未支持**：fused 路径在 `experts_forward_plan` 里对 `expert_offsets` 做 `.tolist()`，每层 host sync，无法在 graph capture 中使用；baseline 的 Python MoE 也有 `.tolist()`，同样不适合 graph。需要固定 expert capacity + device-side offsets + padded/grouped GEMM 后再做 graph。
+1. **CUDA Graph**：fused 路径已支持（padded expert + 固定 `cap=T*K`，无 `.tolist()`，decode graph capture/replay 通过）；baseline 仍有 `.tolist()`，baseline graph 不支持。
 2. **单卡 EP=1**：dispatch/combine 是本地 expert-major 重排，没有真实跨 rank all-to-all；不能宣称多卡收益。
-3. **无 shared expert**：Granite-3.0-1B-A400M 没有 shared expert；shared 加法路径未测。
+3. **shared expert**：kernel 支持 `shared_out` 且单测对齐；Granite 本身没有 shared expert，所以没有 shared e2e 模型。
 4. **only BF16**：3060 Ti 无 FP8 Tensor Core，未做 FP8/INT8。
-5. **expert GEMM 未重写**：A2P/P2A 只负责边界；expert 仍是 cuBLAS，符合"不重写 GEMM"的项目边界。
+5. **expert GEMM 不是手写 kernel**：P0 用 padded `torch.bmm`（cuBLAS），没有重写 grouped GEMM；A2P/P2A 仍是边界算子。
 6. **数值不是 bitwise**：BF16 累加顺序不同，greedy 长序列会分歧；严格 A/B 应比较 logits/teacher forcing。
 
 ---
@@ -247,12 +282,22 @@ cd /home/yaojun/workspace/nano-vllm
 # baseline
 python benchmarks/granite_moe/bench_e2e_granite.py --repeats 3 --decode-tokens 128
 
-# fused
+# fused（padded expert）
 python benchmarks/granite_moe/bench_e2e_granite.py --fused --repeats 3 --decode-tokens 128
+
+# fused + CUDA Graph
+python benchmarks/granite_moe/bench_e2e_granite.py --fused --graph --repeats 3 --decode-tokens 128
 
 # 算子级
 python benchmarks/granite_moe/bench_moe_boundary.py \
   --tokens 1,16,64,128,512,1024 --iters 30
+
+# expert backend
+python benchmarks/granite_moe/bench_expert_backend.py \
+  --tokens 1,4,8,16,64 --json benchmarks/granite_moe/logs/expert_backend.json
+
+# 单测
+python -m pytest tests/test_a2p_p2a_ops.py -q
 ```
 
 fused 模式由脚本设置 `NANOVLLM_MOE_A2P=1`；`a2p_p2a` 是 nano-vllm 仓库内的自包含包，CUDA 源在 `a2p_p2a/csrc/`，首次运行会 JIT 编译到 `a2p_p2a/build/`（需要 ninja；脚本会尝试使用已有 venv 的 ninja）。
@@ -261,10 +306,14 @@ fused 模式由脚本设置 `NANOVLLM_MOE_A2P=1`；`a2p_p2a` 是 nano-vllm 仓�
 
 ## 8. 下一步
 
-按收益排序：
+P0/P1/P2 已完成：
 
-1. **expert GEMM**：用固定 capacity 的 padded `torch.bmm` 或 CUDA grouped GEMM，替换 Python 32 次循环 + `.tolist()`；预计 e2e decode 还能降 2~4×。
-2. **device-side offsets + CUDA Graph**：固定 bucket、固定 expert capacity、每步清零 metadata；把 A2P/P2A 和 expert GEMM 都放进 graph。
-3. **shared expert**：在 P2A 里加 `shared_out`，用 TinyMoE 覆盖这条路径。
-4. **virtual EP / 2 卡 NCCL**：验证 rank 去重、`rank_offsets`、跨 rank combine；单卡结果不能替代。
-5. **vLLM FusedMoE baseline**：用 vLLM 0.32 的 Granite 实现做同模型对照，区分"边界融合"与"生产级 MoE 后端"。
+1. ~~expert GEMM padded bmm~~：已完成，单层 1.4~6.3ms→0.24~0.49ms。
+2. ~~CUDA Graph 固定 buffer~~：已完成，fused decode b1 7.29ms/token、b4 7.94ms/step。
+3. ~~shared expert kernel + pytest~~：已完成，20 tests passed；Granite 无 shared e2e。
+
+后续可选：
+
+4. **TinyMoE shared e2e**：用一个带 shared expert 的小模型跑通完整 P2A `shared_out` 路径。
+5. **attention/KV 侧优化**：fused decode 7.3ms/token 已不是 expert 主导，下一步看 attention/KV/采样。
+6. **vLLM FusedMoE baseline**：同模型对照，区分“边界融合”和“生产级 MoE 后端”；多卡 NCCL 本机没有环境，暂不做。
