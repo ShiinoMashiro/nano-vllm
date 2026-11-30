@@ -26,12 +26,16 @@ parser.add_argument("--max-model-len", type=int, default=256)
 parser.add_argument("--max-batched-tokens", type=int, default=512)
 parser.add_argument("--gpu-mem", type=float, default=0.8)
 parser.add_argument("--a-warps", type=int, default=4, choices=[1, 2, 4, 8])
+parser.add_argument("--no-a-kv", action="store_true", help="disable fused KV write in the A kernel")
+parser.add_argument("--a2p", action="store_true", help="use the dense A2P/P2A add+RMSNorm kernel")
 parser.add_argument("--json", default="")
 args = parser.parse_args()
 
 os.environ["NANOVLLM_A_FUSED"] = "1" if args.mode in ("a", "ap") else "0"
 os.environ["NANOVLLM_P_FUSED"] = "1" if args.mode in ("p", "ap") else "0"
 os.environ["A2P_A_WARPS"] = str(args.a_warps)
+os.environ["NANOVLLM_A_KV_FUSED"] = "0" if args.no_a_kv else "1"
+os.environ["NANOVLLM_CUDA_A2P"] = "1" if args.a2p else "0"
 
 import torch  # noqa: E402
 from transformers import AutoTokenizer  # noqa: E402
@@ -66,7 +70,7 @@ def main():
     total_prompt_tokens = sum(len(ids) for ids in input_ids_list)
     print(
         f"mode={args.mode} graph={args.graph} prompts={args.num_prompts} "
-        f"prompt_tokens={total_prompt_tokens}"
+        f"prompt_tokens={total_prompt_tokens} a2p={args.a2p} a_kv={not args.no_a_kv}"
     )
 
     llm = LLM(
@@ -94,6 +98,8 @@ def main():
     result = {
         "mode": args.mode,
         "graph": args.graph,
+        "a2p": args.a2p,
+        "a_kv": not args.no_a_kv,
         "model": args.model,
         "num_prompts": args.num_prompts,
         "prompt_tokens": total_prompt_tokens,

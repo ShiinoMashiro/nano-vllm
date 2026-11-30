@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from a2p_p2a.a_p_ops import qk_norm_rope, silu_mul
+from a2p_p2a.a_p_ops import qk_norm_rope, qk_norm_rope_kv, silu_mul
 from a2p_p2a.moe_ops import a2p_moe, p2a_moe, pad_experts, unpad_experts
 from a2p_p2a.reference import ref_a2p_moe, ref_p2a_moe, ref_qk_norm_rope, ref_silu_mul
 from nanovllm.layers.rotary_embedding import get_rope
@@ -112,3 +112,64 @@ def test_silu_mul_matches_reference(T, I):
     out = silu_mul(gate_up)
     ref = ref_silu_mul(gate_up)
     torch.testing.assert_close(out.float(), ref.float(), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("T", [1, 7, 64])
+@pytest.mark.parametrize("Hq,Hk,D", [(16, 8, 128), (32, 8, 64)])
+def test_qk_norm_rope_kv_matches_cache_reference(T, Hq, Hk, D):
+    q, k = _make_qkv(T, Hq, Hk, D, seed=7)
+    # v is the third QKV slice; keep the real token stride.
+    qkv = torch.randn(T, (Hq + 2 * Hk) * D, device="cuda", dtype=torch.bfloat16)
+    q = qkv[:, : Hq * D].view(T, Hq, D)
+    k = qkv[:, Hq * D : (Hq + Hk) * D].view(T, Hk, D)
+    v = qkv[:, (Hq + Hk) * D :].view(T, Hk, D)
+    g = torch.Generator(device="cuda").manual_seed(8)
+    qw = torch.randn(D, device="cuda", dtype=torch.bfloat16, generator=g)
+    kw = torch.randn(D, device="cuda", dtype=torch.bfloat16, generator=g)
+    rope = get_rope(D, rotary_dim=D, max_position=4096, base=1e6).to("cuda")
+    pos = torch.arange(T, device="cuda", dtype=torch.int64)
+
+    num_slots = T + 5
+    k_cache = torch.randn(num_slots, Hk * D, device="cuda", dtype=torch.bfloat16)
+    v_cache = torch.randn(num_slots, Hk * D, device="cuda", dtype=torch.bfloat16)
+    k0, v0 = k_cache.clone(), v_cache.clone()
+    perm = torch.randperm(num_slots, device="cuda")[:T].to(torch.int32)
+    perm[::4] = -1
+    ref_q, ref_k = ref_qk_norm_rope(q.clone(), k.clone(), qw, kw, rope.cos_sin_cache, pos, EPS)
+
+    qk_norm_rope_kv(q, k, v, qw, kw, rope.cos_sin_cache, pos, EPS,
+                    k_cache, v_cache, perm)
+    torch.testing.assert_close(q.float(), ref_q.float(), rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(k.float(), ref_k.float(), rtol=2e-2, atol=2e-2)
+
+    written = {int(s) for s in perm.tolist() if s >= 0}
+    for slot in range(num_slots):
+        if slot not in written:
+            assert torch.equal(k_cache[slot], k0[slot])
+            assert torch.equal(v_cache[slot], v0[slot])
+    for t in range(T):
+        slot = int(perm[t].item())
+        if slot < 0:
+            continue
+        torch.testing.assert_close(
+            k_cache[slot].view(Hk, D).float(), ref_k[t].float(), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(
+            v_cache[slot].view(Hk, D).float(), v[t].float(), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("T", [1, 4, 37, 500])
+def test_qk_norm_rope_kv_ignores_unwritten_cache(T):
+    Hq, Hk, D = 16, 8, 128
+    q, k = _make_qkv(T, Hq, Hk, D, seed=9)
+    v = torch.randn(T, Hk, D, device="cuda", dtype=torch.bfloat16)
+    qw = torch.ones(D, device="cuda", dtype=torch.bfloat16)
+    kw = torch.ones(D, device="cuda", dtype=torch.bfloat16)
+    rope = get_rope(D, rotary_dim=D, max_position=4096, base=1e6).to("cuda")
+    pos = torch.arange(T, device="cuda", dtype=torch.int64)
+    k_cache = torch.zeros(T + 3, Hk * D, device="cuda", dtype=torch.bfloat16)
+    v_cache = torch.zeros(T + 3, Hk * D, device="cuda", dtype=torch.bfloat16)
+    slots = torch.full((T,), -1, device="cuda", dtype=torch.int32)
+    qk_norm_rope_kv(q, k, v, qw, kw, rope.cos_sin_cache, pos, EPS,
+                    k_cache, v_cache, slots)
+    assert torch.count_nonzero(k_cache) == 0
+    assert torch.count_nonzero(v_cache) == 0

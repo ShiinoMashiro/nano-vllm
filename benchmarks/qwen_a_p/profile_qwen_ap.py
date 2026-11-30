@@ -17,6 +17,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--model", default="/home/yaojun/huggingface/Qwen3-1.7B")
 parser.add_argument("--mode", choices=["baseline", "a", "p", "ap"], default="baseline")
 parser.add_argument("--graph", action="store_true")
+parser.add_argument("--a2p", action="store_true", help="also enable dense A2P/P2A add+RMSNorm")
 parser.add_argument("--tokens", type=int, default=3)
 parser.add_argument("--json", default="")
 parser.add_argument("--trace", default="")
@@ -24,6 +25,7 @@ args = parser.parse_args()
 
 os.environ["NANOVLLM_A_FUSED"] = "1" if args.mode in ("a", "ap") else "0"
 os.environ["NANOVLLM_P_FUSED"] = "1" if args.mode in ("p", "ap") else "0"
+os.environ["NANOVLLM_CUDA_A2P"] = "1" if args.a2p else "0"
 
 import torch  # noqa: E402
 from torch.profiler import ProfilerActivity, profile  # noqa: E402

@@ -100,10 +100,11 @@ class Attention(nn.Module):
         self.k_scale = self.v_scale = torch.tensor([])
         self.kv_backend = "materialize"
 
-    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, store_kv: bool = True):
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel() and k_cache.dtype == torch.int8:
+            assert store_kv, "int8 KV cache must be written before attention"
             store_kvcache_int8(k, v, k_cache, v_cache, self.k_scale, self.v_scale, context.slot_mapping)
             if context.is_prefill and context.block_tables is None:    # 无前缀缓存,当前 K/V 均为寄存器中的 bf16
                 o = flash_attn_varlen_func(q, k, v,
@@ -133,7 +134,7 @@ class Attention(nn.Module):
                                            max_seqlen_k=context.kv_max_len, cu_seqlens_k=context.kv_cu_k,
                                            softmax_scale=self.scale, causal=True)
             return o
-        if k_cache.numel() and v_cache.numel():
+        if store_kv and k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
         if context.is_prefill:
             if context.block_tables is not None:    # prefix cache

@@ -11,11 +11,13 @@ from nanovllm.layers.layernorm import RMSNorm
 from nanovllm.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from nanovllm.layers.rotary_embedding import get_rope
 from nanovllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
+from nanovllm.utils.context import get_context
 
 _USE_A_FUSED = os.getenv("NANOVLLM_A_FUSED", "0") == "1"
 _USE_P_FUSED = os.getenv("NANOVLLM_P_FUSED", "0") == "1"
+_USE_A_KV_FUSED = os.getenv("NANOVLLM_A_KV_FUSED", "1") == "1"
 if _USE_A_FUSED or _USE_P_FUSED:
-    from a2p_p2a.a_p_ops import qk_norm_rope, silu_mul
+    from a2p_p2a.a_p_ops import qk_norm_rope, qk_norm_rope_kv, silu_mul
 
 
 class Qwen3Attention(nn.Module):
@@ -86,22 +88,42 @@ class Qwen3Attention(nn.Module):
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
+        kv_fused = False
         if (_USE_A_FUSED and not self.qkv_bias
                 and q.dtype == torch.bfloat16
                 and self.head_dim in (64, 128)):
-            # q/k are head-contiguous QKV slices; rewrite in place with token stride.
-            qk_norm_rope(
-                q, k,
-                self.q_norm.weight, self.k_norm.weight,
-                self.rotary_emb.cos_sin_cache, positions,
-                self.q_norm.eps,
+            context = get_context()
+            k_cache = self.attn.k_cache
+            v_cache = self.attn.v_cache
+            can_fuse_kv = (
+                _USE_A_KV_FUSED
+                and context.slot_mapping is not None
+                and context.slot_mapping.numel() == q.size(0)
+                and k_cache.numel() and v_cache.numel()
+                and k_cache.dtype == torch.bfloat16
+                and v_cache.dtype == torch.bfloat16
             )
+            if can_fuse_kv:
+                qk_norm_rope_kv(
+                    q, k, v,
+                    self.q_norm.weight, self.k_norm.weight,
+                    self.rotary_emb.cos_sin_cache, positions,
+                    self.q_norm.eps, k_cache, v_cache, context.slot_mapping,
+                )
+                kv_fused = True
+            else:
+                qk_norm_rope(
+                    q, k,
+                    self.q_norm.weight, self.k_norm.weight,
+                    self.rotary_emb.cos_sin_cache, positions,
+                    self.q_norm.eps,
+                )
         else:
             if not self.qkv_bias:
                 q = self.q_norm(q)
                 k = self.k_norm(k)
             q, k = self.rotary_emb(positions, q, k)
-        o = self.attn(q, k, v)
+        o = self.attn(q, k, v, store_kv=not kv_fused)
         output = self.o_proj(o.flatten(1, -1))
         return output
 

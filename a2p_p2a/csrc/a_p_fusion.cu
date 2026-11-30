@@ -1,9 +1,11 @@
 // A/P fusion experiments for Qwen3-style dense decoder layers.
 //
-// A: q/k per-head RMSNorm + RoPE in one kernel. q/k are head-contiguous slices
-//    of the fused QKV projection output (their token stride is the full QKV
-//    width), rewritten in place so the attention kernel consumes them directly
-//    and no intermediate tensor is materialised.
+// A: q/k per-head RMSNorm + RoPE + paged KV write in one kernel. q/k are
+//    head-contiguous slices of the fused QKV projection output (their token
+//    stride is the full QKV width), rewritten in place so the attention kernel
+//    consumes them directly. k is already in registers after norm/rope; v is
+//    read once and written to the cache, so the standalone store_kvcache
+//    Triton kernel disappears.
 //
 // P: gate/up projection is still cuBLAS; the activation half is a vectorised
 //    silu(gate) * up kernel.  A monolithic P kernel would have to re-read the
@@ -56,6 +58,20 @@ __device__ __forceinline__ void store_float4_to_bf16x4(
   *reinterpret_cast<uint2*>(p) = raw;
 }
 
+template <int ELEMS>
+__device__ __forceinline__ void copy_bf16_vec(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst) {
+  if constexpr (ELEMS == 4) {
+    *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(src);
+  } else {
+#pragma unroll
+    for (int j = 0; j < ELEMS; ++j) {
+      dst[j] = src[j];
+    }
+  }
+}
+
 // One warp handles one head.  Lane `l` owns head_dim/32 contiguous elements.
 // With head_dim 128 that is 4 bf16 = one 8-byte vector load/store.
 template <int ELEMS>
@@ -65,7 +81,8 @@ __device__ __forceinline__ void norm_rope_head(
     const float* __restrict__ cos_sin,
     int head_dim,
     int lane,
-    float eps) {
+    float eps,
+    float (&out)[ELEMS]) {
   const int base = lane * ELEMS;
   float v[ELEMS];
   float sum = 0.0f;
@@ -123,6 +140,10 @@ __device__ __forceinline__ void norm_rope_head(
                        : (v[j] * c + partner[j] * s);
   }
 
+#pragma unroll
+  for (int j = 0; j < ELEMS; ++j) {
+    out[j] = v[j];
+  }
   if constexpr (ELEMS == 4) {
     store_float4_to_bf16x4(x + base, v);
   } else {
@@ -146,6 +167,12 @@ __global__ void qk_norm_rope_kernel(
     int head_dim,
     int64_t q_token_stride,
     int64_t k_token_stride,
+    const __nv_bfloat16* __restrict__ v,
+    int64_t v_token_stride,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    int64_t cache_slot_stride,
+    const int32_t* __restrict__ slot_mapping,
     float eps) {
   // One warp per head.  grid.y is the token, grid.x covers all q and k heads;
   // spreading heads over CTAs gives tiny decode batches enough blocks to use
@@ -163,12 +190,36 @@ __global__ void qk_norm_rope_kernel(
   if (h < num_q_heads) {
     const int64_t off = static_cast<int64_t>(token) * q_token_stride +
                         static_cast<int64_t>(h) * head_dim;
-    norm_rope_head<ELEMS>(q + off, q_weight, cs, head_dim, lane, eps);
+    float out[ELEMS];
+    norm_rope_head<ELEMS>(q + off, q_weight, cs, head_dim, lane, eps, out);
   } else {
     const int kh = h - num_q_heads;
     const int64_t off = static_cast<int64_t>(token) * k_token_stride +
                         static_cast<int64_t>(kh) * head_dim;
-    norm_rope_head<ELEMS>(k + off, k_weight, cs, head_dim, lane, eps);
+    float out[ELEMS];
+    norm_rope_head<ELEMS>(k + off, k_weight, cs, head_dim, lane, eps, out);
+
+    if (k_cache != nullptr) {
+      const int slot = slot_mapping[token];
+      if (slot >= 0) {
+        const int64_t cache_off = static_cast<int64_t>(slot) * cache_slot_stride +
+                                  static_cast<int64_t>(kh) * head_dim +
+                                  static_cast<int64_t>(lane) * ELEMS;
+        // k is already normalised/rotated in registers; only v is a fresh read.
+        if constexpr (ELEMS == 4) {
+          store_float4_to_bf16x4(k_cache + cache_off, out);
+        } else {
+#pragma unroll
+          for (int j = 0; j < ELEMS; ++j) {
+            k_cache[cache_off + j] = __float2bfloat16(out[j]);
+          }
+        }
+        const int64_t v_off = static_cast<int64_t>(token) * v_token_stride +
+                              static_cast<int64_t>(kh) * head_dim +
+                              static_cast<int64_t>(lane) * ELEMS;
+        copy_bf16_vec<ELEMS>(v + v_off, v_cache + cache_off);
+      }
+    }
   }
 }
 
@@ -215,14 +266,18 @@ __global__ void silu_mul_kernel(
 
 }  // namespace
 
-void qk_norm_rope(
+void qk_norm_rope_impl(
     torch::Tensor q,
     torch::Tensor k,
     torch::Tensor q_weight,
     torch::Tensor k_weight,
     torch::Tensor cos_sin_cache,
     torch::Tensor positions,
-    double eps) {
+    double eps,
+    torch::Tensor* v,
+    torch::Tensor* k_cache,
+    torch::Tensor* v_cache,
+    torch::Tensor* slot_mapping) {
   TORCH_CHECK(q.is_cuda() && k.is_cuda(), "q/k must be CUDA");
   TORCH_CHECK(q.scalar_type() == torch::kBFloat16 && k.scalar_type() == torch::kBFloat16,
               "q/k must be bf16");
@@ -254,13 +309,57 @@ void qk_norm_rope(
   const int num_q_heads = static_cast<int>(q.size(1));
   const int num_k_heads = static_cast<int>(k.size(1));
   const int total_heads = num_q_heads + num_k_heads;
+
+  const __nv_bfloat16* v_ptr = nullptr;
+  __nv_bfloat16* k_cache_ptr = nullptr;
+  __nv_bfloat16* v_cache_ptr = nullptr;
+  const int32_t* slot_ptr = nullptr;
+  int64_t v_token_stride = 0;
+  int64_t cache_slot_stride = 0;
+
+  if (v != nullptr) {
+    TORCH_CHECK(k_cache != nullptr && v_cache != nullptr && slot_mapping != nullptr,
+                "KV cache and slot mapping are required with v");
+    TORCH_CHECK(v->is_cuda() && v->scalar_type() == torch::kBFloat16,
+                "v must be CUDA bf16");
+    TORCH_CHECK(v->dim() == 3 && v->size(0) == q.size(0) &&
+                v->size(1) == num_k_heads && v->size(2) == head_dim,
+                "v shape must match k");
+    TORCH_CHECK(v->stride(2) == 1 && v->stride(1) == head_dim,
+                "v head layout mismatch");
+    TORCH_CHECK(k_cache->is_cuda() && v_cache->is_cuda(),
+                "KV cache must be CUDA");
+    TORCH_CHECK(k_cache->scalar_type() == torch::kBFloat16 &&
+                v_cache->scalar_type() == torch::kBFloat16,
+                "fused KV write supports bf16 cache only");
+    TORCH_CHECK(k_cache->is_contiguous() && v_cache->is_contiguous(),
+                "KV cache must be contiguous");
+    TORCH_CHECK(k_cache->numel() == v_cache->numel(),
+                "k/v cache size mismatch");
+    const int64_t slot_stride = static_cast<int64_t>(num_k_heads) * head_dim;
+    TORCH_CHECK(slot_stride > 0 && k_cache->numel() % slot_stride == 0,
+                "KV cache size is not a multiple of kv_heads * head_dim");
+    TORCH_CHECK(slot_mapping->is_cuda() && slot_mapping->is_contiguous(),
+                "slot_mapping must be CUDA contiguous");
+    TORCH_CHECK(slot_mapping->scalar_type() == torch::kInt32,
+                "slot_mapping must be int32");
+    TORCH_CHECK(slot_mapping->numel() == q.size(0),
+                "slot_mapping size mismatch");
+    v_ptr = reinterpret_cast<const __nv_bfloat16*>(v->data_ptr());
+    v_token_stride = v->stride(0);
+    k_cache_ptr = reinterpret_cast<__nv_bfloat16*>(k_cache->data_ptr());
+    v_cache_ptr = reinterpret_cast<__nv_bfloat16*>(v_cache->data_ptr());
+    slot_ptr = slot_mapping->data_ptr<int32_t>();
+    cache_slot_stride = slot_stride;
+  }
+
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   int warps = 4;
   if (const char* env = std::getenv("A2P_A_WARPS")) {
-    const int v = std::atoi(env);
-    if (v == 1 || v == 2 || v == 4 || v == 8) {
-      warps = v;
+    const int n = std::atoi(env);
+    if (n == 1 || n == 2 || n == 4 || n == 8) {
+      warps = n;
     }
   }
   const int blocks_x = (total_heads + warps - 1) / warps;
@@ -280,6 +379,12 @@ void qk_norm_rope(
         head_dim,
         q.stride(0),
         k.stride(0),
+        v_ptr,
+        v_token_stride,
+        k_cache_ptr,
+        v_cache_ptr,
+        cache_slot_stride,
+        slot_ptr,
         static_cast<float>(eps));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   };
@@ -296,6 +401,34 @@ void qk_norm_rope(
   } else {
     dispatch_warps(std::integral_constant<int, 2>{});
   }
+}
+
+void qk_norm_rope(
+    torch::Tensor q,
+    torch::Tensor k,
+    torch::Tensor q_weight,
+    torch::Tensor k_weight,
+    torch::Tensor cos_sin_cache,
+    torch::Tensor positions,
+    double eps) {
+  qk_norm_rope_impl(q, k, q_weight, k_weight, cos_sin_cache, positions, eps,
+                    nullptr, nullptr, nullptr, nullptr);
+}
+
+void qk_norm_rope_kv(
+    torch::Tensor q,
+    torch::Tensor k,
+    torch::Tensor v,
+    torch::Tensor q_weight,
+    torch::Tensor k_weight,
+    torch::Tensor cos_sin_cache,
+    torch::Tensor positions,
+    double eps,
+    torch::Tensor k_cache,
+    torch::Tensor v_cache,
+    torch::Tensor slot_mapping) {
+  qk_norm_rope_impl(q, k, q_weight, k_weight, cos_sin_cache, positions, eps,
+                    &v, &k_cache, &v_cache, &slot_mapping);
 }
 
 torch::Tensor silu_mul(torch::Tensor gate_up) {
@@ -331,6 +464,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("q_weight"), pybind11::arg("k_weight"),
         pybind11::arg("cos_sin_cache"), pybind11::arg("positions"),
         pybind11::arg("eps"));
+  m.def("qk_norm_rope_kv", &qk_norm_rope_kv,
+        "q/k RMSNorm + RoPE + paged KV write (in place)",
+        pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
+        pybind11::arg("q_weight"), pybind11::arg("k_weight"),
+        pybind11::arg("cos_sin_cache"), pybind11::arg("positions"),
+        pybind11::arg("eps"), pybind11::arg("k_cache"), pybind11::arg("v_cache"),
+        pybind11::arg("slot_mapping"));
   m.def("silu_mul", &silu_mul, "silu(gate) * up",
         pybind11::arg("gate_up"));
 }

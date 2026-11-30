@@ -49,6 +49,31 @@ def qk_norm_rope(
     return q, k
 
 
+def qk_norm_rope_kv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    eps: float,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+):
+    """q/k RMSNorm + RoPE + paged bf16 KV write, all in one launch.
+
+    q/k are rewritten in place; k_cache/v_cache are flushed at slot_mapping.
+    slot == -1 is skipped (same semantics as the Triton store_kvcache).
+    """
+    _ext.qk_norm_rope_kv(
+        q, k, v, q_weight, k_weight, cos_sin_cache, positions,
+        float(eps), k_cache, v_cache, slot_mapping,
+    )
+    return q, k
+
+
 def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:
     """silu(gate) * up for gate_up [T, 2I], returns [T, I] bf16."""
     return _ext.silu_mul(gate_up)

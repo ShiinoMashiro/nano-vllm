@@ -1,75 +1,104 @@
-# Qwen3-1.7B A/P 融合算子：实现、调优与结论
+# Qwen3-1.7B 融合算子完整方案：A(+KV) / P / A2P+P2A
 
-> 日期：2026-11-30
+> 日期：2026-12-01
 > 机器：单卡 RTX 3060 Ti 8GB（sm86），torch 2.8.0+cu128，BF16
 > 模型：`/home/yaojun/huggingface/Qwen3-1.7B`（28 层，hidden 2048，intermediate 6144，16 Q heads / 8 KV heads，head_dim 128，q/k RMSNorm + RoPE）
-> 代码：`nano-vllm/a2p_p2a/{a_p_ops.py,csrc/a_p_fusion.cu}`，Qwen 接入在 `nanovllm/models/qwen3.py`
+> 代码：`nano-vllm/a2p_p2a/{a_p_ops.py,csrc/a_p_fusion.cu}`、`nanovllm/models/qwen3.py`、`nanovllm/layers/attention.py`
 > 数据：`nano-vllm/benchmarks/qwen_a_p/logs/`
+> 代码提交：`b73ab94`（A/P 第一版），本次 KV/A2P 完整路径的提交见文末
 
 ---
 
 ## 0. 一句话结论
 
-这次把 A 和 P 都做出来了，但两者的收益来源完全不同：
+Qwen3-1.7B 的四个逻辑算子已经能完整跑通：
 
-1. **A 值得保留**：`q/k RMSNorm + RoPE` 合成一个原地 kernel，Qwen greedy 输出与 baseline 完全一致；CUDA Graph 下 prefill 37.50 → 23.55 ms（**1.59×，-37%**），decode 9.339 → 9.257 ms（约 **+0.9%**）。收益主要不在 decode 的 GPU 算力，而在 **prefill 仍走 eager**：baseline 每层有 q_norm / k_norm / RoPE 的多个 Python + Triton 调用，A 把它们压成一个 kernel。
-2. **P 不值得默认开启**：`silu_mul` 自定义 kernel 的 GPU 时间和 torch.compile 的 `SiluAndMul` 基本一样，P 的端到端基本中性（graph decode 9.339 → 9.467 ms，约 -1.4%；eager decode 略快 2%）。原因是 Qwen 的 P 被 75 MB 的 GEMM 权重主导，activation 只有 12 KB（T=1）到 456 KB（T=38），不是融合能省的主通路。
-3. **不建议把 P 写成单体 kernel**：gate/up GEMM、SiLU*up、down GEMM 之间没有可省的 HBM 主通路；强行 monolith 只会把 cuBLAS 的 GEMM 换掉，风险大于收益。P 的 epilogue 融合保留为实验开关，默认关闭。
+```text
+A: QKV(cuBLAS) + q/k RMSNorm + RoPE + KV write(自研单 kernel) + FlashAttention + O(cuBLAS)
+A2P: residual add + post-attention RMSNorm(自研 dense kernel)
+P: gate/up(cuBLAS) + SiLU*up(自研 vectorized kernel) + down(cuBLAS)
+P2A: combine/residual add + next RMSNorm(自研 dense kernel)
+```
+
+- **A 的 KV write 确实应该融进去**：k 已经在寄存器里完成 norm+RoPE，v 在同一个 kernel 读一次写 cache，省掉独立的 `store_kvcache` Triton kernel 和一次 k 的全局读。bf16 paged cache、`slot=-1`、prefix cache、CUDA Graph 都验证过。
+- **完整方案在 CUDA Graph 下**（2 prompts、38 prompt tokens、64 decode、10 次中位数）：prefill **34.74 → 13.14 ms（2.64×）**，decode **9.048 → 8.749 ms/step（约 3.4%）**。
+- **完整方案在 eager 下**（2 prompts、32 decode、5 次中位数）：prefill **37.06 → 14.77 ms（2.51×）**，decode **33.65 → 10.33 ms/step（3.26×）**。
+- **P 不再做单体 kernel**：P 的 GPU 时间由 75.5 MB/token 的 GEMM 权重主导，activation kernel 只占 decode step 的约 0.5%；能做的只有 vectorization、2D grid 和去掉 eager 下的 torch.compile 调用，这些已经做了。再做 gate/up epilogue 融合或单体 MLP 的收益上限 <1%，风险和工程量不成比例，**到此为止，保留组合式 P**。
+- **正确性**：62 个 pytest 通过；Qwen greedy 输出在 A+KV、A+P+KV、完整四算子路径下都与 baseline 逐 token 一致（4 prompts × 32 token）。
 
 ---
 
-## 1. 实现范围
+## 1. 四个逻辑算子与开关
 
-### 1.1 A：`qk_norm_rope`
-
-逻辑：
+### 1.1 A
 
 ```text
 qkv = qkv_proj(x)                         # cuBLAS
-q, k, v = qkv.split(...)
-qk_norm_rope(q, k, q_norm.w, k_norm.w, cos_sin_cache, positions, eps)
-  = 每个 head 的 RMSNorm(q) -> RMSNorm(k) -> RoPE(q) -> RoPE(k)
-o = flash_attn(q, k, v)                   # 复用 FlashAttention
+q, k, v = qkv.split(...)                  # q/k 是 QKV 切片，token stride=4096
+qk_norm_rope_kv(q, k, v, ...)             # 自研单 kernel，原地改写 q/k
+  = per-head RMSNorm(q), RMSNorm(k)
+  = RoPE(q), RoPE(k)
+  = k/v 写 paged KV cache（slot_mapping）
+o = flash_attn(q, k, v)                   # prefill 用 varlen；decode 用 paged cache
 out = o_proj(o)                           # cuBLAS
 ```
 
-kernel 设计：
+关键点：
 
-- 一个 warp 处理一个 head，`grid.y = token`，`grid.x = ceil((Hq + Hk) / WARPS)`；
-- q/k 是 QKV 输出的切片，**token stride = 4096**，不是 `heads * head_dim`；kernel 显式接收 `q.stride(0)` / `k.stride(0)`，原地改写，不做 `.contiguous()`；
-- 每 lane 负责 `head_dim/32` 个连续元素（128 → 4 个 bf16，8B load/store）；
-- warp 内 reduce sum of squares，再广播到所有 lane；
-- RoPE 的配对元素在 `lane ^ 16`，用一次 `__shfl_xor_sync` 交换；
-- cos/sin cache 是 fp32，按 position 直接读；
-- 为和 baseline 的 bf16 舍入顺序一致，norm 后先 round 到 bf16，再乘 weight、再 round 到 bf16，最后 RoPE；
-- 使用当前 CUDA stream，原地写、无新分配，可被 CUDA Graph 捕获。
+- 一个 warp 处理一个 head；`grid.y=token`，`grid.x` 覆盖 q+k 共 24 个 head；
+- q/k 的 token stride 直接用 `q.stride(0)/k.stride(0)`，不做 `.contiguous()`；
+- k 的 cache 写入使用寄存器里的 norm+RoPE 结果，不再回读 k；
+- v 只读一次，直接写 v cache；
+- `slot == -1` 时跳过写 cache（和原 Triton `store_kvcache` 语义一致）；
+- 只融合 bf16 KV cache；int8 KV 走原来的 `store_kvcache_int8` fallback；
+- 所有 kernel 用当前 stream，无新分配，可被 CUDA Graph 捕获。
 
-### 1.2 P：`silu_mul` 组合算子
+### 1.2 A2P / P2A
+
+复用已有的 dense `add_rmsnorm`：
 
 ```text
-gate_up = gate_up_proj(x)      # cuBLAS
-h = silu_mul(gate_up)          # 自定义 CUDA kernel: silu(gate) * up
-out = down_proj(h)             # cuBLAS
+A2P: normed, residual = add_rmsnorm(attn_out, residual, post_attn_norm_w)
+P2A: normed, residual = add_rmsnorm(mlp_out,  residual, next_norm_w)
 ```
 
-- `silu_mul` 按 8 个 bf16（16B）向量化读写；
-- `grid.y = token`，`grid.x` 覆盖 `intermediate/8` 个向量，避免每个元素做整数除法/取模；
-- 这是**组合式 P**，不是单体 MLP；GEMM 仍交给 cuBLAS。
+Qwen 里通过 `NANOVLLM_CUDA_A2P=1` 打开，和 A/P 正交。
 
-### 1.3 开关
+### 1.3 P
+
+```text
+gate_up = gate_up_proj(x)                 # cuBLAS
+h = silu_mul(gate_up)                     # 自研 vectorized kernel
+out = down_proj(h)                        # cuBLAS
+```
+
+`silu_mul`：
+
+- 8 个 bf16（16B）向量化读写；
+- `grid.y=token`，`grid.x` 覆盖 `I/8` 个向量，避免每元素除法/取模；
+- 输出 `[T,I]`，gate/up 和 down 仍是 cuBLAS。
+
+### 1.4 开关
 
 ```bash
-# A：Qwen 的 q/k norm + RoPE 走自定义 kernel
-NANOVLLM_A_FUSED=1
-
-# P：MLP 的 activation 走自定义 silu_mul
-NANOVLLM_P_FUSED=1
-
-# A 的并行粒度：每个 block 1/2/4/8 个 warp（默认 4）
-A2P_A_WARPS=4
+NANOVLLM_A_FUSED=1        # A: qk norm + RoPE + KV write
+NANOVLLM_A_KV_FUSED=1     # 默认 1；设为 0 可只做 qk norm+RoPE，不写 KV
+NANOVLLM_P_FUSED=1        # P: silu_mul
+NANOVLLM_CUDA_A2P=1       # A2P/P2A: dense add+rmsnorm
+A2P_A_WARPS=4             # A kernel 每个 CTA 的 warp 数
 ```
 
-三个开关默认都是关闭，baseline 路径不受影响。
+完整方案：
+
+```bash
+NANOVLLM_A_FUSED=1 \
+NANOVLLM_A_KV_FUSED=1 \
+NANOVLLM_P_FUSED=1 \
+NANOVLLM_CUDA_A2P=1 \
+A2P_A_WARPS=4 \
+../venv/bin/python benchmarks/qwen_a_p/bench_e2e_qwen.py \
+  --mode ap --a2p --graph ...
+```
 
 ---
 
@@ -77,268 +106,236 @@ A2P_A_WARPS=4
 
 ### 2.1 基线
 
-命令：
+Qwen3-1.7B，2 prompts、38 prompt tokens、64 decode、5/10 次中位数，CUDA Graph：
 
-```bash
-cd nano-vllm
-PATH=/home/yaojun/workspace/venv-vllm/bin:$PATH \
-  ../venv/bin/python benchmarks/qwen_a_p/bench_e2e_qwen.py \
-  --mode baseline --graph --num-prompts 2 --decode-tokens 64 \
-  --repeats 5 --max-model-len 256 --gpu-mem 0.8
-```
+| 模式 | prefill | decode step |
+|---|---:|---:|
+| baseline（10 次） | 34.74 ms | 9.048 ms |
 
-基线数据（graph，2 prompts，38 prompt tokens，64 decode，5 次中位数）：
+Eager 基线（2 prompts、32 decode、5 次）：
 
-| 指标 | baseline |
-|---|---:|
-| prefill | 37.50 ms |
-| decode step（2 prompts 合计） | 9.339 ms |
-| decode / token | 4.669 ms |
+| 模式 | prefill | decode step |
+|---|---:|---:|
+| baseline | 37.06 ms | 33.65 ms |
 
-### 2.2 A v1：先按“连续 q/k”写，接入 Qwen 时失败
+> 3060 Ti 的 prefill 受 GPU 时钟/主机调度影响明显；同一配置 10 次 prefill 的范围可见 §3。decode 更稳定，所以结论以 decode 和 10 次中位数为准。
 
-第一版假设 `q/k` 是 `[T, heads, D]` 连续张量，直接原地写。跑 Qwen 时立即报：
+### 2.2 A v1：连续 q/k 假设失败
+
+第一版按 `q/k` 是 `[T, heads, D]` 连续张量写，接入 Qwen 报：
 
 ```text
 RuntimeError: q/k must be contiguous
 ```
 
-原因：`qkv.split` 出来的 q/k 形状是 `[T, H, D]`，但 token 维 stride 是 `qkv` 的总宽度 `(16+8+8)*128 = 4096`，不是 `H*D`；`q.is_contiguous()` 为 False。
+原因：QKV 切片的 token stride 是总宽度 `(16+8+8)*128=4096`，不是 `heads*D`。处理：
 
-处理：
+- 不调用 `.contiguous()`，避免两次 copy；
+- kernel 接收 `q/k/v` 的 token stride，只要求 head 内连续；
+- 用真实的 `qkv[:, :Hq*D].view(T,Hq,D)` 做单测；
+- 结果与 eager reference 一致，greedy token 与 baseline 一致。
 
-- 不调用 `.contiguous()`。那会多两次 copy、多两个中间 tensor，正好吃掉融合收益；
-- kernel 增加 `q_token_stride` / `k_token_stride`，只要求 head 内连续（`stride(1)=D, stride(2)=1`）；
-- 用 `qkv[:, :Hq*D].view(T,Hq,D)` 这种真实切片做单测，A 结果与 eager reference 一致；
-- greedy token 与 baseline 完全一致。
+### 2.3 A v2：warp 粒度调优
 
-这一步的教训：**融合算子的接口必须接受真实框架里的 stride/layout，不能默认 contiguous**。
+从“一个 block 处理一个 token，8 个 warp 轮询所有 head”改成“一个 warp 一个 head”，`A2P_A_WARPS` 控制每 CTA 的 warp 数。graph 结果（A 未融 KV，2 prompts/64 decode/5 次）：
 
-### 2.3 A v2：并行粒度 1/2/4/8 warp
+| warps | prefill ms | decode step ms |
+|---:|---:|---:|
+| 1 | 26.76 | 9.305 |
+| 2 | 24.71 | 9.325 |
+| **4** | **23.55** | **9.257** |
+| 8 | 27.17 | 9.291 |
 
-v1 是“一个 block 处理一个 token，block 内 8 个 warp 轮询所有 head”。decode T=1 时只有 1 个 block，24 个 head 串行在 8 个 warp 上，SM 利用率很低。
+选 **4**：prefill 最好，decode 也在误差内最好。
 
-改成“一个 warp 一个 head”，用 `grid.x` 覆盖 q+k 共 24 个 head，`A2P_A_WARPS` 控制每 block 的 warp 数。graph 结果（2 prompts，64 decode，5 次中位数）：
+### 2.4 A v3：KV write 融进 A
 
-| A2P_A_WARPS | prefill ms | decode step ms | decode/token ms |
-|---:|---:|---:|---:|
-| 1 | 26.76 | 9.305 | 4.652 |
-| 2 | 24.71 | 9.325 | 4.663 |
-| **4** | **23.55** | **9.257** | **4.629** |
-| 8 | 27.17 | 9.291 | 4.645 |
+实现：
 
-选 **4**：prefill 最好，decode 也在误差内最好。1 warp/block 的 block 太小（32 线程），8 warp/block 又回到每 token 只有 3 个 block；4 warp 在“块数”和“块大小”之间平衡。
+- A kernel 增加 `v`、`k_cache`、`v_cache`、`slot_mapping`、`cache_slot_stride`；
+- q head 只做 norm+RoPE；k head 做完后，把寄存器里的 k 写 cache，同时把 v 原样写 cache；
+- `Attention.forward(..., store_kv=False)` 跳过原来的 Triton `store_kvcache`；
+- 只支持 bf16 cache；int8 cache 自动走旧路径。
 
-### 2.4 P v1 → v2：扁平 grid 改 2D grid
+对比（graph 10 次中位数）：
 
-P v1 用一维扁平 grid，每个线程计算 `row = idx / (I/8)`、`col = idx % (I/8)`。v2 改成 `grid.y = token`、`grid.x` 覆盖一行，去掉每个元素的除法和取模。
+| A 配置 | prefill ms | decode step ms |
+|---|---:|---:|
+| A 不融 KV | 26.89 | 9.057 |
+| **A 融 KV** | **25.31** | **9.030** |
 
-结果（graph，2 prompts，64 decode，5 次中位数）：
+eager 下差距更大（5 次中位数）：
+
+| A 配置 | prefill ms | decode step ms |
+|---|---:|---:|
+| A 不融 KV | 22.58 | 21.77 |
+| **A 融 KV** | **18.19** | **18.94** |
+
+原因：eager 下每层少一次 Triton `store_kvcache` 调用，`slot` 检查和 v 读写都还在，但 launch 成本被省掉。graph 下 launch 已被捕获，只剩 k 读和 kernel 合并的少量收益，所以 decode 只有约 0.3%。
+
+profile 证据（prefill + 3 decode）：
+
+- baseline：`store_kvcache_kernel` 84 次、约 112.7 µs；
+- A+KV：`store_kvcache_kernel` **消失**；
+- `qk_norm_rope_kernel<4,4>` 从约 2.0 µs/次变为约 2.3 µs/次（多了 cache 写），但总时间仍下降。
+
+### 2.5 P v1 → v2
+
+P v1 一维扁平 grid，每元素做除法和取模；v2 改成 `grid.y=token` 的二维 grid。graph 结果（5 次中位数）：
 
 | 版本 | prefill ms | decode step ms |
 |---|---:|---:|
 | P v1（扁平） | 35.32 | 9.483 |
 | P v2（2D） | 31.54 | 9.467 |
 
-v2 的 prefill 好一些，但 decode 仍略慢于 baseline。注意：这里的 prefill 差异有一部分是 eager 下 Python/launch 的波动，不能全部归因于 grid 形状；真正稳定的证据是 kernel profile（见 2.6）。
+P 的 decode 始终在 baseline 附近；P 的主要收益是 eager 下少一次 torch.compile `SiluAndMul` 调用，而不是 GPU 融合。
 
-### 2.5 A/P 端到端结果
+### 2.6 A2P/P2A 接入
 
-#### CUDA Graph（decode 走 graph，prefill 仍 eager）
+Qwen 的 `RMSNorm.forward` 在 `NANOVLLM_CUDA_A2P=1` 时调用 `a2p_dense`，把 residual add + RMSNorm 合成一个 kernel。graph 10 次中位数：
 
-2 prompts，38 prompt tokens，64 decode，5 次中位数：
+| 模式 | prefill ms | decode step ms |
+|---|---:|---:|
+| baseline | 34.74 | 9.048 |
+| baseline + A2P/P2A | 31.71 | 8.936 |
 
-| 模式 | prefill ms | decode step ms | decode/token ms | prefill 相对 baseline | decode 相对 baseline |
-|---|---:|---:|---:|---:|---:|
-| baseline | 37.50 | 9.339 | 4.669 | 1.00× | 1.00× |
-| A | **23.55** | 9.257 | 4.629 | **1.59×** | 1.009× |
-| P | 31.54 | 9.467 | 4.733 | 1.19× | 0.986× |
-| A+P | **22.37** | 9.309 | 4.654 | **1.68×** | 1.003× |
+eager 下收益更大；这也是完整方案 prefill 进一步下降的主要原因之一。
 
-#### Eager（prefill 和 decode 都走 eager）
+---
 
-2 prompts，38 prompt tokens，32 decode，5 次中位数：
+## 3. 完整结果
 
-| 模式 | prefill ms | decode step ms | decode/token ms | prefill 相对 baseline | decode 相对 baseline |
-|---|---:|---:|---:|---:|---:|
-| baseline | 35.34 | 31.09 | 15.54 | 1.00× | 1.00× |
-| A | **27.48** | **23.02** | **11.51** | **1.29×** | **1.35×** |
-| P | 30.69 | 30.45 | 15.22 | 1.15× | 1.02× |
-| A+P | **19.54** | **20.55** | **10.27** | **1.81×** | **1.51×** |
+### 3.1 CUDA Graph（10 次中位数）
 
-> eager 的 prefill baseline 是 35.34 ms，graph 表里是 37.50 ms；两表是不同进程、不同 decode 长度，不要跨表直接比较绝对值。每个表内部才是同一口径的 A/B。
+2 prompts、38 prompt tokens、64 decode：
 
-### 2.6 kernel profile：收益到底来自哪
+| 模式 | prefill ms | decode step ms | prefill 相对 baseline | decode 相对 baseline |
+|---|---:|---:|---:|---:|
+| baseline | 34.74 | 9.048 | 1.00× | 1.00× |
+| P only | 32.37 | 8.931 | 1.07× | 1.013× |
+| A2P/P2A only | 31.71 | 8.936 | 1.10× | 1.013× |
+| A + KV | 25.31 | 9.030 | **1.37×** | 1.002× |
+| A + KV + A2P/P2A | 15.72 | 8.825 | **2.21×** | 1.025× |
+| **A + P + KV + A2P/P2A** | **13.14** | **8.749** | **2.64×** | **1.034×** |
 
-命令：
+单次 prefill 范围（10 次）：
 
-```bash
-PATH=/home/yaojun/workspace/venv-vllm/bin:$PATH A2P_A_WARPS=4 \
-  ../venv/bin/python benchmarks/qwen_a_p/profile_qwen_ap.py \
-  --mode a --graph --tokens 3
-```
+| 模式 | min | median | max |
+|---|---:|---:|---:|
+| baseline | 25.16 | 34.74 | 45.52 |
+| A + KV | 18.26 | 25.31 | 30.20 |
+| A + KV + A2P/P2A | 13.93 | 15.72 | 23.69 |
+| 完整四算子 | 11.22 | 13.14 | 25.77 |
 
-用 `torch.profiler` 抓一次 prefill + 3 个 decode step。关键观察：
+> prefill 范围重叠说明 3060 Ti 上单次测量噪声很大；但完整方案的中位数和大多数样本都低于 baseline，趋势是稳定的。decode 的范围更窄，适合做结论。
 
-- baseline 的 RoPE 是独立的 Triton kernel：`triton_poi_fused__to_copy_cat_0` 112 次 + `triton_poi_fused__to_copy_cat_1` 112 次（28 层 × 4 次前向）；
-- q/k RMSNorm 也是独立的 `triton_red/per_...` kernel；
-- A 路径下这些全部消失，只剩 `qk_norm_rope_kernel<4,4>`，在 profile 窗口内 84 次、合计 167.9 us，约 **2.0 us/次**；
-- P 的 baseline `triton_poi_fused_mul_silu_0` 在窗口内 84 + 28 次、合计 186 us；P 的自定义 `silu_mul_kernel` 84 次、合计 137 us。**GPU 时间同一量级**，自定义 kernel 并不慢，但也没有把 75 MB 权重的 GEMM 时间省掉，所以 e2e 中性。
+### 3.2 Eager（5 次中位数）
 
-这解释了为什么 A 的 prefill 收益远大于 decode：
+2 prompts、38 prompt tokens、32 decode：
 
-- **prefill 在 nano-vllm 里不走 CUDA Graph**（`run_model` 中 `is_prefill` 直接 `self.model(...)`），每层 q_norm / k_norm / rope 的 Python 调用 + Triton launch 都还在；
-- **decode 走 CUDA Graph**，baseline 的 launch 已经被图吃掉，A 只剩一个约 2 us/layer 的 GPU kernel 收益，所以 decode 只快不到 1%；
-- eager 表里 A 的 decode 快 26%，主要也是 Python/launch 的减少，而不是 GPU 算力。
+| 模式 | prefill ms | decode step ms | prefill 相对 baseline | decode 相对 baseline |
+|---|---:|---:|---:|---:|
+| baseline | 37.06 | 33.65 | 1.00× | 1.00× |
+| A + KV | 18.19 | 18.94 | **2.04×** | **1.78×** |
+| **A + P + KV + A2P/P2A** | **14.77** | **10.33** | **2.51×** | **3.26×** |
 
-### 2.7 正确性
+eager 收益比 graph 大，因为 prefill 和 decode 都没有 CUDA Graph：A、P、A2P/P2A 都减少了 Python/Triton 调用。
 
-- `pytest -q tests/test_a2p_p2a_ops.py`：**52 passed**；
-- A 与 eager reference 的 bf16 max diff：小 T 为 0，大 T 约 `2e-3`（PyTorch reduction 顺序不同），`assert_close(atol=2e-2)` 通过；
-- P 与 `F.silu(gate)*up` 的 bf16 max diff：约 `1.55e-2`（`__expf` fast math），`assert_close(atol=2e-2)` 通过；
+### 3.3 结论口径
+
+- **prefill**：A+KV 和 A2P/P2A 的收益最明显；P 也有贡献。完整方案 graph 中位数 34.74→13.14 ms。
+- **decode graph**：launch 已被 Graph 吃掉，完整方案的 GPU 计算没有大变化，只有约 3% 的收益；不要把这 3% 说成“融合算子的 GPU 加速”。
+- **decode eager**：A/P/A2P/P2A 减少的 Python/launch 成本叠加，完整方案 33.65→10.33 ms；这是 eager 口径，不是 graph。
+
+---
+
+## 4. 正确性
+
+- `pytest -q tests/test_a2p_p2a_ops.py`：**62 passed**；
+- A 与 eager reference 的 bf16 max diff：小 T 为 0，大 T 约 `2e-3`（PyTorch reduction 顺序差异），`assert_close(atol=2e-2)` 通过；
+- P 与 `F.silu(gate)*up` 的 bf16 max diff 约 `1.55e-2`（`__expf` fast math）；
+- KV write 单测覆盖：2D/4D cache、`slot=-1`、未写行保持不变、q/k/v 真实 QKV stride；
 - Qwen greedy 输出：
-  - graph，2 prompts × 64 decode：baseline / A / P / A+P 全部逐 token 一致；
-  - graph，4 prompts × 32 decode：baseline / A+P 全部逐 token 一致；
-  - eager，2 prompts × 32 decode：全部一致。
+  - graph 4 prompts × 32 decode：baseline / A+KV / A+P+KV / 完整四算子全部逐 token 一致；
+  - graph 2 prompts × 64 decode：A+KV / 完整四算子与 baseline 一致；
+  - eager 2 prompts × 32 decode：完整四算子与 baseline 一致。
 
 ---
 
-## 3. 分析：为什么 A 有收益，P 没有
+## 5. P 为什么到此为止
 
-### 3.1 A 的收益不是“算得更快”
+P 的优化选项和量化依据：
 
-q/k RMSNorm + RoPE 的计算量很小：每层约 `(Hq+Hk) * D` 个元素，T=1 时只有 3072 个 bf16。自研 kernel 的 2 us 不是靠算力赢，而是靠：
+| 方案 | 能省什么 | 上限/风险 | 结论 |
+|---|---|---|---|
+| 向量化 `silu_mul` | 激活的读写指令数 | 已完成；GPU 时间约 1.7 µs/层 | 保留 |
+| 2D grid 去掉除/模 | 少量整数指令 | 已完成；decode 仍接近 parity | 保留 |
+| 把 SiLU*up 融进 gate/up GEMM epilogue | 省写/读 `h[T,I]` | T=1 省 12 KB，T=38 省 456 KB；权重 75.5 MB；需要自定义 GEMM/CUTLASS | 不做：收益 <0.6%，要替换 cuBLAS |
+| activation + down 单体 kernel | 省一次 `h` 写/读和一次 launch | down 权重 25.2 MB，仍是搬运主导；自定义 GEMV/GEMM 很难打过 cuBLAS | 不做 |
+| 预分配 activation workspace | 省 allocator 调用 | Graph 下无分配；eager 每层一次缓存分配，远小于 9 ms step | 不做 |
+| 把 P 和 P2A 的 residual+norm 合并 | 省 mlp_out 写/读 | 跨边界；需要 down GEMM epilogue + 行归约；已有 A2P/P2A 边界更稳 | 不做 |
 
-1. 少 launch：baseline 每层 q_norm、k_norm、RoPE 至少 3 个 Python/Triton 调用；A 是 1 个；
-2. 少中间 tensor：baseline 的 q_norm/k_norm 各产生一个新 tensor；A 原地写 QKV 切片；
-3. 少一次 q/k 读写：norm 和 RoPE 在寄存器里连续完成。
+量化：
 
-这些收益在 **eager** 下最明显；CUDA Graph 已经把 launch 摊掉，所以 decode graph 只剩 GPU kernel 的约 1%。
+- 完整 profile 中 `silu_mul_kernel` 84 次、143.5 µs；decode 3 步对应 28 层 × 3 次，单步约 47.8 µs；
+- graph decode step 约 8.75 ms，activation 只占 **约 0.55%**；
+- Qwen P 权重：gate/up 50.3 MB + down 25.2 MB = **75.5 MB/token**；activation 中间量 T=1 12 KB、T=38 456 KB；
+- 所以任何 P-only 的新 kernel，理论上限也就是 activation 的时间和中间量；真正能省的是 GEMM 本身，而 GEMM 已经是 cuBLAS。
 
-### 3.2 P 的融合边界不对
-
-Qwen P 的权重：
-
-- gate/up：`2048 × 12288 × 2B = 50.3 MB`
-- down：`6144 × 2048 × 2B = 25.2 MB`
-- 合计约 **75.5 MB / token**（decode T=1）
-
-activation 中间量：
-
-- T=1：`6144 × 2B = 12 KB`
-- T=38：`38 × 6144 × 2B = 456 KB`
-
-也就是说，P 的时间几乎全在“把 75 MB 权重从 HBM 搬到 SM”，activation 的读写和 kernel 数都不是主通路。把 SiLU*up 融进一个自定义 kernel 不会减少权重流量；把 SiLU*up 融进 gate/up GEMM 的 epilogue 才可能少一次中间写，但那需要自定义 GEMM/CUTLASS epilogue，收益上限也只是 12–456 KB 的写流量，远小于 75 MB。
-
-**结论**：P 的“组合式实现 + 自定义 activation”可以作为基础算子练习，但不建议默认开启，更不建议写单体 MLP kernel。P 的真正优化空间在 GEMM 本身（tile、GEMV、权重布局），不在 activation 融合。
-
-### 3.3 框架路径决定了优化重点
-
-nano-vllm 当前：
-
-```text
-prefill: model(...)  # eager
-decode:  CUDA Graph replay
-```
-
-所以：
-
-- 对 prefill 有效的优化：减少 Python 调用、减少 kernel 数、减少中间 tensor；
-- 对 decode 有效的优化：减少 GPU kernel 时间、减少 HBM 流量、提高并行度；
-- 同一个 A 融合，在 prefill 上是 1.59×，在 decode graph 上只有 1.009×，这不是实现问题，而是**测量口径和框架路径不同**。
+P 仍有价值的地方：eager prefill 下替换 torch.compile 的 `SiluAndMul`，减少 Python/launch 开销；完整 graph 中 P 对 prefill 有约 2.6 ms 的贡献（15.72→13.14 ms），但这不是 GPU 计算融合。**保留 P 作为组合式算子和完整方案的一部分，不再写单体 P。**
 
 ---
 
-## 4. 洞见与取舍
-
-1. **先问“这条路径有没有 Graph”**。同样是 kernel 融合，prefill（eager）和 decode（graph）的收益可以差一个数量级；不看框架路径就报“融合提升 X%”会误导。
-2. **融合要挑“主通路”**。A 的 q/k norm+RoPE 虽小，但在每层 eager 路径上重复 28 次，且能原地改写；P 的 activation 在 75 MB 权重面前可以忽略。
-3. **不要为了接口好看做 `.contiguous()`**。QKV 切片的 token stride 是真实布局；多一次 copy 可能把融合收益全部吃掉。
-4. **原地写是 Graph 友好的关键**。A 不分配新 tensor，q/k 直接写回 QKV 切片；CUDA Graph 下地址稳定，capture/replay 都正常。
-5. **数值对齐 baseline 的舍入顺序**。A 在 norm 后 round 到 bf16 再乘 weight，和 Qwen 的 `RMSNorm` 路径一致；否则 greedy token 可能在长序列上分叉。
-6. **P 的“没收益”也是结果**。它说明当前 shape/GPU 下，MLP 的瓶颈是权重带宽和 cuBLAS GEMM，不是 activation launch；这比硬写一个更慢的 monolith 更有价值。
-7. **单卡 3060 Ti 的边界**：sm86 没有 TMA/FP8 Tensor Core；prefill 的 GEMM/FlashAttention 已经很强。自研 A/P 的合理目标是“减少固定开销、改善布局、做 epilogue”，不是替换 cuBLAS/FlashAttention。
-
----
-
-## 5. 复现
+## 6. 复现
 
 ```bash
 cd /home/yaojun/workspace/nano-vllm
 export PATH=/home/yaojun/workspace/venv-vllm/bin:$PATH
 
-# 单测
+# 62 个单测
 ../venv/bin/python -m pytest -q tests/test_a2p_p2a_ops.py
 
-# 算子微基准（注意：CUDA Event 含 CPU 调度，适合看趋势，不是纯 GPU 时间）
-../venv/bin/python benchmarks/qwen_a_p/bench_a_p_ops.py \
-  --rows 1,4,16,64,128,500 --iters 50 --warmup 10 \
-  --json benchmarks/qwen_a_p/logs/bench_a_p_ops.json
+# 完整四算子，graph
+NANOVLLM_A_FUSED=1 NANOVLLM_A_KV_FUSED=1 \
+NANOVLLM_P_FUSED=1 NANOVLLM_CUDA_A2P=1 A2P_A_WARPS=4 \
+../venv/bin/python benchmarks/qwen_a_p/bench_e2e_qwen.py \
+  --mode ap --a2p --graph --num-prompts 2 --decode-tokens 64 \
+  --repeats 10 --max-model-len 256 --gpu-mem 0.8 \
+  --json benchmarks/qwen_a_p/logs/e2e_full_graph10.json
 
-# 端到端：graph
-for m in baseline a p ap; do
-  ../venv/bin/python benchmarks/qwen_a_p/bench_e2e_qwen.py \
-    --mode $m --graph --num-prompts 2 --decode-tokens 64 --repeats 5 \
-    --max-model-len 256 --gpu-mem 0.8 \
-    --json benchmarks/qwen_a_p/logs/e2e_${m}_graph.json
-done
+# 完整四算子，eager
+NANOVLLM_A_FUSED=1 NANOVLLM_A_KV_FUSED=1 \
+NANOVLLM_P_FUSED=1 NANOVLLM_CUDA_A2P=1 A2P_A_WARPS=4 \
+../venv/bin/python benchmarks/qwen_a_p/bench_e2e_qwen.py \
+  --mode ap --a2p --num-prompts 2 --decode-tokens 32 \
+  --repeats 5 --max-model-len 256 --gpu-mem 0.8 \
+  --json benchmarks/qwen_a_p/logs/e2e_full_eager.json
 
-# 端到端：eager
-for m in baseline a p ap; do
-  ../venv/bin/python benchmarks/qwen_a_p/bench_e2e_qwen.py \
-    --mode $m --num-prompts 2 --decode-tokens 32 --repeats 5 \
-    --max-model-len 256 --gpu-mem 0.8 \
-    --json benchmarks/qwen_a_p/logs/e2e_${m}_eager.json
-done
-
-# kernel profile + Chrome trace
+# profile + trace
 A2P_A_WARPS=4 ../venv/bin/python benchmarks/qwen_a_p/profile_qwen_ap.py \
-  --mode ap --graph --tokens 3 \
-  --json benchmarks/qwen_a_p/logs/profile_ap_graph.json \
-  --trace benchmarks/qwen_a_p/logs/trace_ap_graph.json
+  --mode ap --a2p --graph --tokens 3 \
+  --json benchmarks/qwen_a_p/logs/profile_full_graph.json \
+  --trace benchmarks/qwen_a_p/logs/trace_full_graph.json
 ```
 
-查看 trace：Chrome `chrome://tracing` 或 Perfetto 打开 `benchmarks/qwen_a_p/logs/trace_*_graph.json`。
-
 ---
 
-## 6. 限制与后续
-
-### 6.1 这次没做的
-
-- 只验证了 Qwen3-1.7B；Llama-3.2-1B 和 Granite 还没有切到同一个 A 接口；
-- 只做单卡 TP=1，没有 TP/EP、多卡、prefix cache；
-- 没有和 HuggingFace logits 逐层对齐，只做了 eager reference + greedy token 对齐；
-- 没有把 KV write 融进 A；当前仍是 flash-attn 前独立的 `store_kvcache_kernel`；
-- P 没有做 CUTLASS GEMM epilogue，也没有做 decode GEMV 版本。
-
-### 6.2 下一步优先级
-
-1. **A 继续做**：
-   - 把 KV write 融进 `qk_norm_rope`（需要处理 paged cache / slot_mapping），目标是 prefill 再少一个 kernel；
-   - 支持 Llama 的 head_dim 64 / 无 qk norm 分支，Granite 的 attention scale；
-   - 在 Qwen 上测长 prompt（256/512/1024 token），确认 A 的 prefill 收益随 T 的变化；
-   - 测 TP=2，确认 stride/layout 和 Graph 仍然成立。
-2. **P 不作为主线**：
-   - 保留 `NANOVLLM_P_FUSED` 作为实验开关；
-   - 如果继续，优先做 **gate/up GEMM + SiLU epilogue** 的 CUTLASS 版本，而不是自定义 activation；
-   - 先测 decode GEMV 的 tile/split-K，确认是否能打过 cuBLAS；打不过就停。
-3. **记录口径**：
-   - 以后所有“融合收益”都注明 eager/graph、prefill/decode、T、batch、dtype；
-   - 不再用算子微基准的 CUDA Event 数字冒充纯 GPU 时间；kernel 级结论用 profiler 的 device time。
-
----
-
-## 7. 相关文件
+## 7. 文件与后续
 
 | 文件 | 作用 |
 |---|---|
-| `a2p_p2a/csrc/a_p_fusion.cu` | A 的 qk_norm_rope + P 的 silu_mul |
+| `a2p_p2a/csrc/a_p_fusion.cu` | A 的 qk norm+RoPE+KV write；P 的 silu_mul |
 | `a2p_p2a/a_p_ops.py` | Python wrapper / JIT build |
-| `a2p_p2a/reference.py` | `ref_qk_norm_rope`、`ref_silu_mul` |
-| `nanovllm/models/qwen3.py` | 环境变量 A/B 接入 |
-| `tests/test_a2p_p2a_ops.py` | 52 个测试，含 strided QKV、head_dim 64/128、warps 变体 |
-| `benchmarks/qwen_a_p/bench_a_p_ops.py` | 算子微基准 |
-| `benchmarks/qwen_a_p/bench_e2e_qwen.py` | Qwen 端到端 A/B |
-| `benchmarks/qwen_a_p/profile_qwen_ap.py` | kernel profile + Chrome trace |
-| `benchmarks/qwen_a_p/logs/` | 原始 JSON / 日志 / trace |
+| `a2p_p2a/reference.py` | A/P reference |
+| `nanovllm/layers/attention.py` | `store_kv` 开关，避免 A 路径重复写 KV |
+| `nanovllm/models/qwen3.py` | Qwen A/P/KV/A2P 接入与开关 |
+| `tests/test_a2p_p2a_ops.py` | 62 个测试，含 KV cache/slot=-1/stride |
+| `benchmarks/qwen_a_p/` | 端到端、profile、Chrome trace、结果 |
+| `docs/A_P_FUSION_PLAN.md` | 设计、模型矩阵、调优模板 |
+
+后续（不影响本次完整方案）：
+
+- A 的 KV write 目前只支持 bf16；int8 KV 仍走原路径，若要融 int8 需要把动态量化写进 A；
+- 三个模型里这次只完成 Qwen3-1.7B；Llama 需要 head_dim 64/无 qk norm 分支，Granite 需要 attention scale/MoE P 分支；
+- 多卡 TP、长 prompt（512/1024）、prefix cache 复用率还没有系统测；
+- P 若要继续，应该从 GEMM 本身（CUTLASS epilogue / decode GEMV）入手，而不是继续加 activation kernel。
