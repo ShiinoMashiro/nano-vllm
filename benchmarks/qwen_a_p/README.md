@@ -54,7 +54,7 @@ P is kept as a composite operator. Its activation kernel is ~1.7 us/layer and
 A monolithic P or gate/up epilogue GEMM has a <1% upper bound on this shape,
 so it is intentionally not implemented. See `RESULTS.md` §5.
 
-Full write-up: [`RESULTS.md`](RESULTS.md).
+Full write-up: [`RESULTS.md`](RESULTS.md). Code: `cfa1d1e` on `feat/granite-a2p-p2a`.
 
 ## Commands
 
