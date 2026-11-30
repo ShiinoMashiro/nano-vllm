@@ -1,8 +1,10 @@
 import pytest
 import torch
 
+from a2p_p2a.a_p_ops import qk_norm_rope, silu_mul
 from a2p_p2a.moe_ops import a2p_moe, p2a_moe, pad_experts, unpad_experts
-from a2p_p2a.reference import ref_a2p_moe, ref_p2a_moe
+from a2p_p2a.reference import ref_a2p_moe, ref_p2a_moe, ref_qk_norm_rope, ref_silu_mul
+from nanovllm.layers.rotary_embedding import get_rope
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -75,3 +77,38 @@ def test_invalid_tokens_are_masked():
     )
     assert torch.count_nonzero(p2a_normed[valid:]) == 0
     assert torch.count_nonzero(p2a_res[valid:]) == 0
+
+
+def _make_qkv(T, Hq, Hk, D, seed=0):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    qkv = torch.randn(T, (Hq + 2 * Hk) * D, device="cuda", dtype=torch.bfloat16, generator=g)
+    q = qkv[:, : Hq * D].view(T, Hq, D)
+    k = qkv[:, Hq * D : (Hq + Hk) * D].view(T, Hk, D)
+    return q, k
+
+
+@pytest.mark.parametrize("T", [1, 7, 64, 129])
+@pytest.mark.parametrize("Hq,Hk,D", [(16, 8, 128), (32, 8, 64)])
+@pytest.mark.parametrize("warps", ["1", "4", "8"])
+def test_qk_norm_rope_matches_reference(T, Hq, Hk, D, warps, monkeypatch):
+    monkeypatch.setenv("A2P_A_WARPS", warps)
+    q, k = _make_qkv(T, Hq, Hk, D, seed=4)
+    g = torch.Generator(device="cuda").manual_seed(5)
+    qw = torch.randn(D, device="cuda", dtype=torch.bfloat16, generator=g)
+    kw = torch.randn(D, device="cuda", dtype=torch.bfloat16, generator=g)
+    rope = get_rope(D, rotary_dim=D, max_position=4096, base=1e6).to("cuda")
+    pos = torch.arange(T, device="cuda", dtype=torch.int64)
+    ref_q, ref_k = ref_qk_norm_rope(q.clone(), k.clone(), qw, kw, rope.cos_sin_cache, pos, EPS)
+    qk_norm_rope(q, k, qw, kw, rope.cos_sin_cache, pos, EPS)
+    torch.testing.assert_close(q.float(), ref_q.float(), rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(k.float(), ref_k.float(), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("T", [1, 4, 37, 500])
+@pytest.mark.parametrize("I", [256, 6144])
+def test_silu_mul_matches_reference(T, I):
+    g = torch.Generator(device="cuda").manual_seed(6)
+    gate_up = torch.randn(T, 2 * I, device="cuda", dtype=torch.bfloat16, generator=g)
+    out = silu_mul(gate_up)
+    ref = ref_silu_mul(gate_up)
+    torch.testing.assert_close(out.float(), ref.float(), rtol=2e-2, atol=2e-2)

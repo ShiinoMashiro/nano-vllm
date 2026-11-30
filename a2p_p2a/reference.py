@@ -90,3 +90,31 @@ def ref_expert_forward(expert_input, plan, input_weight, output_weight, intermed
         h = F.silu(h[..., :intermediate_size]) * h[..., intermediate_size:]
         out[start:end] = F.linear(h, output_weight[e])
     return out
+
+
+def ref_qk_norm_rope(q, k, q_weight, k_weight, cos_sin_cache, positions, eps=1e-6):
+    """Eager reference for Qwen-style q/k per-head RMSNorm + RoPE.
+
+    Mirrors the baseline op order (bf16 round after norm and after the norm
+    weight) so the fused kernel can be checked bit-exactly.
+    """
+    def norm(x, w):
+        xf = x.float()
+        var = xf.pow(2).mean(dim=-1, keepdim=True)
+        y = (xf * torch.rsqrt(var + eps)).to(x.dtype).mul_(w)
+        return y
+
+    def rope(x, cos, sin):
+        x1, x2 = torch.chunk(x.float(), 2, dim=-1)
+        y1 = x1 * cos - x2 * sin
+        y2 = x2 * cos + x1 * sin
+        return torch.cat((y1, y2), dim=-1).to(x.dtype)
+
+    cos_sin = cos_sin_cache[positions.long()]
+    cos, sin = cos_sin.chunk(2, dim=-1)
+    return rope(norm(q, q_weight), cos, sin), rope(norm(k, k_weight), cos, sin)
+
+
+def ref_silu_mul(gate_up):
+    gate, up = gate_up.chunk(2, dim=-1)
+    return (torch.nn.functional.silu(gate.float()) * up.float()).to(gate_up.dtype)

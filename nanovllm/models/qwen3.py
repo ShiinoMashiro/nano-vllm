@@ -1,3 +1,5 @@
+import os
+
 import torch
 from torch import nn
 import torch.distributed as dist
@@ -9,6 +11,11 @@ from nanovllm.layers.layernorm import RMSNorm
 from nanovllm.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from nanovllm.layers.rotary_embedding import get_rope
 from nanovllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
+
+_USE_A_FUSED = os.getenv("NANOVLLM_A_FUSED", "0") == "1"
+_USE_P_FUSED = os.getenv("NANOVLLM_P_FUSED", "0") == "1"
+if _USE_A_FUSED or _USE_P_FUSED:
+    from a2p_p2a.a_p_ops import qk_norm_rope, silu_mul
 
 
 class Qwen3Attention(nn.Module):
@@ -79,10 +86,21 @@ class Qwen3Attention(nn.Module):
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
-        if not self.qkv_bias:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
-        q, k = self.rotary_emb(positions, q, k)
+        if (_USE_A_FUSED and not self.qkv_bias
+                and q.dtype == torch.bfloat16
+                and self.head_dim in (64, 128)):
+            # q/k are head-contiguous QKV slices; rewrite in place with token stride.
+            qk_norm_rope(
+                q, k,
+                self.q_norm.weight, self.k_norm.weight,
+                self.rotary_emb.cos_sin_cache, positions,
+                self.q_norm.eps,
+            )
+        else:
+            if not self.qkv_bias:
+                q = self.q_norm(q)
+                k = self.k_norm(k)
+            q, k = self.rotary_emb(positions, q, k)
         o = self.attn(q, k, v)
         output = self.o_proj(o.flatten(1, -1))
         return output
@@ -112,7 +130,10 @@ class Qwen3MLP(nn.Module):
 
     def forward(self, x):
         gate_up = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if _USE_P_FUSED and gate_up.dtype == torch.bfloat16 and gate_up.size(-1) % 16 == 0:
+            x = silu_mul(gate_up)
+        else:
+            x = self.act_fn(gate_up)
         x = self.down_proj(x)
         return x
 

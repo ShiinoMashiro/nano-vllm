@@ -1,11 +1,11 @@
-"""Dense A2P/P2A prototypes.
+"""A2P/P2A boundary prototypes and A/P fusion experiments.
 
-A2P (Attention -> MLP) and P2A (MLP -> Attention) share the same dense
-boundary primitive: residual add + RMSNorm. The CUDA kernel fuses both and
-keeps the summed activations in registers for the normalize pass.
+A2P (Attention -> MLP) and P2A (MLP -> Attention) share the dense boundary
+primitive: residual add + RMSNorm.  A/P experiments add the q/k RMSNorm+RoPE
+kernel and the vectorised silu_mul epilogue used by Qwen3.
 """
 
-__all__ = ["a2p_dense", "p2a_dense"]
+__all__ = ["a2p_dense", "p2a_dense", "qk_norm_rope", "silu_mul"]
 
 
 def a2p_dense(*args, **kwargs):
@@ -16,5 +16,17 @@ def a2p_dense(*args, **kwargs):
 
 def p2a_dense(*args, **kwargs):
     from .dense_ops import p2a_dense as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def qk_norm_rope(*args, **kwargs):
+    from .a_p_ops import qk_norm_rope as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def silu_mul(*args, **kwargs):
+    from .a_p_ops import silu_mul as _impl
 
     return _impl(*args, **kwargs)

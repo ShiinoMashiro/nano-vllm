@@ -1,0 +1,33 @@
+{
+  "mode": "baseline",
+  "graph": false,
+  "model": "/home/yaojun/huggingface/Qwen3-1.7B",
+  "num_prompts": 1,
+  "prompt_tokens": 18,
+  "decode_tokens": 8,
+  "prefill_ms_median": 52.06682900006854,
+  "prefill_ms_all": [
+    52.06682900006854
+  ],
+  "decode_step_ms_median": 29.914304000044467,
+  "decode_step_ms_all": [
+    29.914304000044467
+  ],
+  "decode_per_token_ms_median": 29.914304000044467,
+  "tokens": [
+    [
+      151667,
+      198,
+      32313,
+      11,
+      279,
+      1196,
+      374,
+      10161,
+      330
+    ]
+  ],
+  "tokens_text": "<think>\nOkay, the user is asking \"",
+  "peak_alloc_gb": 5.589825024,
+  "num_kvcache_blocks": 72
+}
