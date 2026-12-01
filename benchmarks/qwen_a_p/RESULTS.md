@@ -5,7 +5,7 @@
 > 模型：`/home/yaojun/huggingface/Qwen3-1.7B`（28 层，hidden 2048，intermediate 6144，16 Q heads / 8 KV heads，head_dim 128，q/k RMSNorm + RoPE）
 > 代码：`nano-vllm/a2p_p2a/{a_p_ops.py,csrc/a_p_fusion.cu}`、`nanovllm/models/qwen3.py`、`nanovllm/layers/attention.py`
 > 数据：`nano-vllm/benchmarks/qwen_a_p/logs/`
-> 代码提交：`b73ab94`（A/P 第一版）、`cfa1d1e`（KV write + 完整四算子路径）
+> 代码提交：`b73ab94`（A/P 第一版）、`cfa1d1e`（KV write + 完整四算子）、`d874311`（精确 P 激活 + Granite）；最终 Qwen 数字对应 `d874311`
 
 ---
 

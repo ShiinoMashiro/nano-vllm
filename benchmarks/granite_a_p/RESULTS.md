@@ -6,6 +6,7 @@
 > 结构：24 层、hidden 1024、16/8 heads、head_dim 64、无 q/k norm、32 experts/top-8、intermediate 512、residual multiplier 0.22
 > 代码：`nano-vllm/a2p_p2a/csrc/a_p_fusion.cu`、`nanovllm/models/granite_moe.py`、`nanovllm/layers/attention.py`
 > 基准：`nano-vllm/benchmarks/granite_moe/bench_e2e_granite.py`、`profile_granite_ap.py`
+> 代码提交：`d874311`
 
 ---
 

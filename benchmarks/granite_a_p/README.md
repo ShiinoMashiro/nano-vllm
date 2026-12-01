@@ -48,7 +48,7 @@ Full output tokens equal the A2P path exactly; A2P vs baseline matches the first
 46/63 tokens and then diverges from BF16 accumulation, as documented in the
 existing A2P report.
 
-Full write-up: [`RESULTS.md`](RESULTS.md).
+Full write-up: [`RESULTS.md`](RESULTS.md). Code: `d874311` on `feat/granite-a2p-p2a`.
 
 ## Commands
 
