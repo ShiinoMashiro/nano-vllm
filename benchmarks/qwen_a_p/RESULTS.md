@@ -21,10 +21,10 @@ P2A: combine/residual add + next RMSNorm(自研 dense kernel)
 ```
 
 - **A 的 KV write 确实应该融进去**：k 已经在寄存器里完成 norm+RoPE，v 在同一个 kernel 读一次写 cache，省掉独立的 `store_kvcache` Triton kernel 和一次 k 的全局读。bf16 paged cache、`slot=-1`、prefix cache、CUDA Graph 都验证过。
-- **完整方案在 CUDA Graph 下**（2 prompts、38 prompt tokens、64 decode、10 次中位数）：prefill **34.74 → 13.14 ms（2.64×）**，decode **9.048 → 8.749 ms/step（约 3.4%）**。
-- **完整方案在 eager 下**（2 prompts、32 decode、5 次中位数）：prefill **37.06 → 14.77 ms（2.51×）**，decode **33.65 → 10.33 ms/step（3.26×）**。
+- **完整方案在 CUDA Graph 下**（2 prompts、38 prompt tokens、64 decode、10 次中位数）：prefill **34.74 → 15.0 ms（约 2.32×）**，decode **9.048 → 8.40 ms/step（约 7.7%）**。
+- **完整方案在 eager 下**（2 prompts、32 decode、5 次中位数）：prefill **37.06 → 11.48 ms（3.23×）**，decode **33.65 → 10.43 ms/step（3.23×）**。
 - **P 不再做单体 kernel**：P 的 GPU 时间由 75.5 MB/token 的 GEMM 权重主导，activation kernel 只占 decode step 的约 0.5%；能做的只有 vectorization、2D grid 和去掉 eager 下的 torch.compile 调用，这些已经做了。再做 gate/up epilogue 融合或单体 MLP 的收益上限 <1%，风险和工程量不成比例，**到此为止，保留组合式 P**。
-- **正确性**：62 个 pytest 通过；Qwen greedy 输出在 A+KV、A+P+KV、完整四算子路径下都与 baseline 逐 token 一致（4 prompts × 32 token）。
+- **正确性**：68 个 pytest 通过；Qwen greedy 输出在 A+KV、A+P+KV、完整四算子路径下都与 baseline 逐 token 一致（4 prompts × 32 token）。
 
 ---
 
@@ -216,7 +216,7 @@ eager 下收益更大；这也是完整方案 prefill 进一步下降的主要�
 | A2P/P2A only | 31.71 | 8.936 | 1.10× | 1.013× |
 | A + KV | 25.31 | 9.030 | **1.37×** | 1.002× |
 | A + KV + A2P/P2A | 15.72 | 8.825 | **2.21×** | 1.025× |
-| **A + P + KV + A2P/P2A** | **13.14** | **8.749** | **2.64×** | **1.034×** |
+| **A + P + KV + A2P/P2A** | **15.05** | **8.394** | **2.31×** | **1.078×** |
 
 单次 prefill 范围（10 次）：
 
@@ -225,7 +225,7 @@ eager 下收益更大；这也是完整方案 prefill 进一步下降的主要�
 | baseline | 25.16 | 34.74 | 45.52 |
 | A + KV | 18.26 | 25.31 | 30.20 |
 | A + KV + A2P/P2A | 13.93 | 15.72 | 23.69 |
-| 完整四算子 | 11.22 | 13.14 | 25.77 |
+| 完整四算子 | 10.60 | 15.00 | 22.55 |
 
 > prefill 范围重叠说明 3060 Ti 上单次测量噪声很大；但完整方案的中位数和大多数样本都低于 baseline，趋势是稳定的。decode 的范围更窄，适合做结论。
 
@@ -237,23 +237,23 @@ eager 下收益更大；这也是完整方案 prefill 进一步下降的主要�
 |---|---:|---:|---:|---:|
 | baseline | 37.06 | 33.65 | 1.00× | 1.00× |
 | A + KV | 18.19 | 18.94 | **2.04×** | **1.78×** |
-| **A + P + KV + A2P/P2A** | **14.77** | **10.33** | **2.51×** | **3.26×** |
+| **A + P + KV + A2P/P2A** | **11.48** | **10.43** | **3.23×** | **3.23×** |
 
 eager 收益比 graph 大，因为 prefill 和 decode 都没有 CUDA Graph：A、P、A2P/P2A 都减少了 Python/Triton 调用。
 
 ### 3.3 结论口径
 
-- **prefill**：A+KV 和 A2P/P2A 的收益最明显；P 也有贡献。完整方案 graph 中位数 34.74→13.14 ms。
-- **decode graph**：launch 已被 Graph 吃掉，完整方案的 GPU 计算没有大变化，只有约 3% 的收益；不要把这 3% 说成“融合算子的 GPU 加速”。
-- **decode eager**：A/P/A2P/P2A 减少的 Python/launch 成本叠加，完整方案 33.65→10.33 ms；这是 eager 口径，不是 graph。
+- **prefill**：A+KV 和 A2P/P2A 的收益最明显；P 也有贡献。完整方案 graph 中位数 34.74→15.0 ms。
+- **decode graph**：launch 已被 Graph 吃掉，完整方案只剩约 7.7% 的收益；不要把它说成“融合算子的 GPU 加速”。
+- **decode eager**：A/P/A2P/P2A 减少的 Python/launch 成本叠加，完整方案 33.65→10.43 ms；这是 eager 口径，不是 graph。
 
 ---
 
 ## 4. 正确性
 
-- `pytest -q tests/test_a2p_p2a_ops.py`：**62 passed**；
+- `pytest -q tests/test_a2p_p2a_ops.py`：**68 passed**；
 - A 与 eager reference 的 bf16 max diff：小 T 为 0，大 T 约 `2e-3`（PyTorch reduction 顺序差异），`assert_close(atol=2e-2)` 通过；
-- P 与 `F.silu(gate)*up` 的 bf16 max diff 约 `1.55e-2`（`__expf` fast math）；
+- P 与 PyTorch bf16 激活路径逐元素一致（测试形状 max diff 0）；
 - KV write 单测覆盖：2D/4D cache、`slot=-1`、未写行保持不变、q/k/v 真实 QKV stride；
 - Qwen greedy 输出：
   - graph 4 prompts × 32 decode：baseline / A+KV / A+P+KV / 完整四算子全部逐 token 一致；
@@ -277,12 +277,12 @@ P 的优化选项和量化依据：
 
 量化：
 
-- 完整 profile 中 `silu_mul_kernel` 84 次、143.5 µs；decode 3 步对应 28 层 × 3 次，单步约 47.8 µs；
-- graph decode step 约 8.75 ms，activation 只占 **约 0.55%**；
+- 完整 profile 中 `silu_mul_kernel` 84 次、161.9 µs；decode 3 步对应 28 层 × 3 次，单步约 54.0 µs；
+- graph decode step 约 8.4 ms，activation 只占 **约 0.64%**；
 - Qwen P 权重：gate/up 50.3 MB + down 25.2 MB = **75.5 MB/token**；activation 中间量 T=1 12 KB、T=38 456 KB；
 - 所以任何 P-only 的新 kernel，理论上限也就是 activation 的时间和中间量；真正能省的是 GEMM 本身，而 GEMM 已经是 cuBLAS。
 
-P 仍有价值的地方：eager prefill 下替换 torch.compile 的 `SiluAndMul`，减少 Python/launch 开销；完整 graph 中 P 对 prefill 有约 2.6 ms 的贡献（15.72→13.14 ms），但这不是 GPU 计算融合。**保留 P 作为组合式算子和完整方案的一部分，不再写单体 P。**
+P 仍有价值的地方：eager prefill 下替换 torch.compile 的 `SiluAndMul`，减少 Python/launch 开销；完整 graph 中 P 的贡献不稳定（15.72→15.05 ms），但这不是 GPU 计算融合。**保留 P 作为组合式算子和完整方案的一部分，不再写单体 P。**
 
 ---
 
@@ -292,7 +292,7 @@ P 仍有价值的地方：eager prefill 下替换 torch.compile 的 `SiluAndMul`
 cd /home/yaojun/workspace/nano-vllm
 export PATH=/home/yaojun/workspace/venv-vllm/bin:$PATH
 
-# 62 个单测
+# 68 个单测
 ../venv/bin/python -m pytest -q tests/test_a2p_p2a_ops.py
 
 # 完整四算子，graph
@@ -329,7 +329,7 @@ A2P_A_WARPS=4 ../venv/bin/python benchmarks/qwen_a_p/profile_qwen_ap.py \
 | `a2p_p2a/reference.py` | A/P reference |
 | `nanovllm/layers/attention.py` | `store_kv` 开关，避免 A 路径重复写 KV |
 | `nanovllm/models/qwen3.py` | Qwen A/P/KV/A2P 接入与开关 |
-| `tests/test_a2p_p2a_ops.py` | 62 个测试，含 KV cache/slot=-1/stride |
+| `tests/test_a2p_p2a_ops.py` | 68 个测试，含 KV cache/slot=-1/stride |
 | `benchmarks/qwen_a_p/` | 端到端、profile、Chrome trace、结果 |
 | `docs/A_P_FUSION_PLAN.md` | 设计、模型矩阵、调优模板 |
 

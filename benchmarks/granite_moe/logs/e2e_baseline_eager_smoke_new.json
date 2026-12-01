@@ -1,0 +1,36 @@
+{
+  "mode": "baseline",
+  "graph": false,
+  "a": false,
+  "p": false,
+  "a_kv": true,
+  "model": "/home/yaojun/huggingface/granite-3.0-1b-a400m-instruct",
+  "num_prompts": 1,
+  "prompt_tokens": 19,
+  "decode_tokens": 8,
+  "prefill_ms_median": 185.61087400303222,
+  "prefill_ms_all": [
+    185.61087400303222
+  ],
+  "decode_step_ms_median": 80.81664200108207,
+  "decode_step_ms_all": [
+    80.81664200108207
+  ],
+  "decode_per_token_ms_median": 80.81664200108207,
+  "tokens": [
+    [
+      36,
+      474,
+      225,
+      36,
+      12423,
+      225,
+      38,
+      32,
+      0
+    ]
+  ],
+  "tokens_text": "2 + 2 equals 4.<|end_of_text|>",
+  "peak_alloc_gb": 5.701883904,
+  "num_kvcache_blocks": 240
+}

@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from a2p_p2a.a_p_ops import qk_norm_rope, qk_norm_rope_kv, silu_mul
+from a2p_p2a.a_p_ops import qk_norm_rope, qk_norm_rope_kv, rope_kv, silu_mul
 from a2p_p2a.moe_ops import a2p_moe, p2a_moe, pad_experts, unpad_experts
 from a2p_p2a.reference import ref_a2p_moe, ref_p2a_moe, ref_qk_norm_rope, ref_silu_mul
 from nanovllm.layers.rotary_embedding import get_rope
@@ -173,3 +173,28 @@ def test_qk_norm_rope_kv_ignores_unwritten_cache(T):
                     k_cache, v_cache, slots)
     assert torch.count_nonzero(k_cache) == 0
     assert torch.count_nonzero(v_cache) == 0
+
+
+@pytest.mark.parametrize("T", [1, 7, 64])
+@pytest.mark.parametrize("Hq,Hk,D", [(16, 8, 64), (16, 8, 128)])
+def test_rope_kv_matches_reference(T, Hq, Hk, D):
+    q, k = _make_qkv(T, Hq, Hk, D, seed=10)
+    v = torch.randn(T, Hk, D, device="cuda", dtype=torch.bfloat16)
+    rope = get_rope(D, rotary_dim=D, max_position=4096, base=10000).to("cuda")
+    pos = torch.arange(T, device="cuda", dtype=torch.int64)
+    cos_sin = rope.cos_sin_cache[pos]
+    cos, sin = cos_sin.chunk(2, dim=-1)
+    from nanovllm.layers.rotary_embedding import apply_rotary_emb
+    ref_q = apply_rotary_emb(q.clone(), cos, sin)
+    ref_k = apply_rotary_emb(k.clone(), cos, sin)
+    slots = torch.arange(T, device="cuda", dtype=torch.int32) + 2
+    k_cache = torch.zeros(T + 4, Hk * D, device="cuda", dtype=torch.bfloat16)
+    v_cache = torch.zeros(T + 4, Hk * D, device="cuda", dtype=torch.bfloat16)
+    rope_kv(q, k, v, rope.cos_sin_cache, pos, k_cache, v_cache, slots)
+    torch.testing.assert_close(q.float(), ref_q.float(), rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(k.float(), ref_k.float(), rtol=2e-2, atol=2e-2)
+    for t in range(T):
+        slot = int(slots[t].item())
+        torch.testing.assert_close(k_cache[slot].view(Hk, D).float(), ref_k[t].float(),
+                                   rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(v_cache[slot].view(Hk, D).float(), v[t].float())

@@ -10,11 +10,17 @@ from nanovllm.layers.layernorm import RMSNorm
 from nanovllm.layers.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
 from nanovllm.layers.rotary_embedding import get_rope
 from nanovllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
+from nanovllm.utils.context import get_context
 
 _USE_MOE_A2P = os.getenv("NANOVLLM_MOE_A2P", "0") == "1"
 _USE_EXPERT_LOOP = os.getenv("NANOVLLM_EXPERT_LOOP", "0") == "1"
+_USE_A_FUSED = os.getenv("NANOVLLM_A_FUSED", "0") == "1"
+_USE_A_KV_FUSED = os.getenv("NANOVLLM_A_KV_FUSED", "1") == "1"
+_USE_P_FUSED = os.getenv("NANOVLLM_P_FUSED", "0") == "1"
 if _USE_MOE_A2P:
     from a2p_p2a.moe_ops import a2p_moe, p2a_moe, pad_experts, unpad_experts
+if _USE_A_FUSED or _USE_P_FUSED:
+    from a2p_p2a.a_p_ops import rope_kv, silu_mul
 
 
 class GraniteMoeAttention(nn.Module):
@@ -71,8 +77,29 @@ class GraniteMoeAttention(nn.Module):
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
-        q, k = self.rotary_emb(positions, q, k)
-        o = self.attn(q, k, v)
+        kv_fused = False
+        if (_USE_A_FUSED and q.dtype == torch.bfloat16
+                and self.head_dim in (64, 128)):
+            context = get_context()
+            k_cache = self.attn.k_cache
+            v_cache = self.attn.v_cache
+            can_fuse_kv = (
+                _USE_A_KV_FUSED
+                and context.slot_mapping is not None
+                and context.slot_mapping.numel() == q.size(0)
+                and k_cache.numel() and v_cache.numel()
+                and k_cache.dtype == torch.bfloat16
+                and v_cache.dtype == torch.bfloat16
+            )
+            if can_fuse_kv:
+                rope_kv(q, k, v, self.rotary_emb.cos_sin_cache, positions,
+                        k_cache, v_cache, context.slot_mapping)
+                kv_fused = True
+            else:
+                q, k = self.rotary_emb(positions, q, k)
+        else:
+            q, k = self.rotary_emb(positions, q, k)
+        o = self.attn(q, k, v, store_kv=not kv_fused)
         return self.o_proj(o.flatten(1, -1))
 
 
@@ -114,6 +141,12 @@ class GraniteMoe(nn.Module):
         )
         self.act_fn = nn.SiLU()
 
+    def _activate(self, h: torch.Tensor) -> torch.Tensor:
+        if _USE_P_FUSED and h.dtype == torch.bfloat16 and h.size(-1) % 16 == 0:
+            rows = silu_mul(h.reshape(-1, h.size(-1)))
+            return rows.view(*h.shape[:-1], self.intermediate_size)
+        return self.act_fn(h[..., : self.intermediate_size]) * h[..., self.intermediate_size :]
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Baseline PyTorch MoE: router -> top-k -> sort -> per-expert GEMM -> index_add.
         logits = self.router(hidden_states)
@@ -134,7 +167,7 @@ class GraniteMoe(nn.Module):
             rows = token_idx[offset : offset + n]
             x = hidden_states[rows]
             h = torch.nn.functional.linear(x, self.input_linear.weight[e])
-            h = self.act_fn(h[..., : self.intermediate_size]) * h[..., self.intermediate_size :]
+            h = self._activate(h)
             y = torch.nn.functional.linear(h, self.output_linear.weight[e])
             y = y * sorted_gates[offset : offset + n, None]
             out.index_add_(0, rows, y)
@@ -151,7 +184,7 @@ class GraniteMoe(nn.Module):
             if end <= start:
                 continue
             h = F.linear(expert_input[start:end], self.input_linear.weight[e])
-            h = self.act_fn(h[..., : self.intermediate_size]) * h[..., self.intermediate_size :]
+            h = self._activate(h)
             out[start:end] = F.linear(h, self.output_linear.weight[e])
         return out
 
@@ -173,7 +206,7 @@ class GraniteMoe(nn.Module):
                 cap = max(int(counts.max().item()), 1) if counts.numel() else 1
         padded = pad_experts(plan.expert_input, plan.expert_offsets, self.num_experts, cap)
         h = torch.bmm(padded, self.input_linear.weight.transpose(1, 2))
-        h = self.act_fn(h[..., : self.intermediate_size]) * h[..., self.intermediate_size :]
+        h = self._activate(h)
         out_pad = torch.bmm(h, self.output_linear.weight.transpose(1, 2))
         return unpad_experts(out_pad, plan.expert_offsets, self.num_experts, cap, rows)
 

@@ -30,7 +30,7 @@ CUDA Graph, 2 prompts / 38 prompt tokens / 64 decode, 10-repeat median:
 | A2P/P2A only | 31.71 | 8.936 |
 | A + KV | 25.31 | 9.030 |
 | A + KV + A2P/P2A | 15.72 | 8.825 |
-| **A + P + KV + A2P/P2A** | **13.14** | **8.749** |
+| **A + P + KV + A2P/P2A** | **15.05** | **8.394** |
 
 Eager, 2 prompts / 38 prompt tokens / 32 decode, 5-repeat median:
 
@@ -38,7 +38,7 @@ Eager, 2 prompts / 38 prompt tokens / 32 decode, 5-repeat median:
 |---|---:|---:|
 | baseline | 37.06 | 33.65 |
 | A + KV | 18.19 | 18.94 |
-| **A + P + KV + A2P/P2A** | **14.77** | **10.33** |
+| **A + P + KV + A2P/P2A** | **11.48** | **10.43** |
 
 Why the graph/eager gap is large: nano-vllm's prefill bypasses the decode
 CUDA graph, so A/P/A2P/P2A remove Python/Triton launches there. Decode is
@@ -49,8 +49,8 @@ A's KV write removes the standalone `store_kvcache_kernel`: k is already in
 registers after norm+RoPE and v is read once. bf16 paged cache, `slot=-1`,
 prefix cache and CUDA Graph are covered.
 
-P is kept as a composite operator. Its activation kernel is ~1.7 us/layer and
-~0.55% of a decode step; Qwen P is dominated by 75.5 MB/token of GEMM weights.
+P is kept as a composite operator. Its activation kernel is ~1.9 us/layer and
+~0.6% of a decode step; Qwen P is dominated by 75.5 MB/token of GEMM weights.
 A monolithic P or gate/up epilogue GEMM has a <1% upper bound on this shape,
 so it is intentionally not implemented. See `RESULTS.md` §5.
 

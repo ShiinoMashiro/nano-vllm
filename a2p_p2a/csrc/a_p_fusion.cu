@@ -73,8 +73,9 @@ __device__ __forceinline__ void copy_bf16_vec(
 }
 
 // One warp handles one head.  Lane `l` owns head_dim/32 contiguous elements.
-// With head_dim 128 that is 4 bf16 = one 8-byte vector load/store.
-template <int ELEMS>
+// With head_dim 128 that is 4 bf16 = one 8-byte vector load/store.  NORM=false
+// is the Granite/Llama path: RoPE only, no per-head RMSNorm.
+template <int ELEMS, bool NORM>
 __device__ __forceinline__ void norm_rope_head(
     __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ weight,
@@ -89,36 +90,44 @@ __device__ __forceinline__ void norm_rope_head(
 
   if constexpr (ELEMS == 4) {
     load_bf16x4_to_float4(x + base, v);
-    float wv[4];
-    load_bf16x4_to_float4(weight + base, wv);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      sum += v[j] * v[j];
-    }
-    sum = warp_reduce_sum(sum);
-    sum = __shfl_sync(0xffffffffu, sum, 0);
-    const float rms = rsqrtf(sum / static_cast<float>(head_dim) + eps);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      v[j] = __bfloat162float(__float2bfloat16(v[j] * rms));
-      v[j] *= wv[j];
-      v[j] = __bfloat162float(__float2bfloat16(v[j]));
-    }
   } else {
 #pragma unroll
     for (int j = 0; j < ELEMS; ++j) {
-      const float xv = __bfloat162float(x[base + j]);
-      v[j] = xv;
-      sum += xv * xv;
+      v[j] = __bfloat162float(x[base + j]);
     }
-    sum = warp_reduce_sum(sum);
-    sum = __shfl_sync(0xffffffffu, sum, 0);
-    const float rms = rsqrtf(sum / static_cast<float>(head_dim) + eps);
+  }
+
+  if constexpr (NORM) {
+    if constexpr (ELEMS == 4) {
+      float wv[4];
+      load_bf16x4_to_float4(weight + base, wv);
 #pragma unroll
-    for (int j = 0; j < ELEMS; ++j) {
-      v[j] = __bfloat162float(__float2bfloat16(v[j] * rms));
-      v[j] *= __bfloat162float(weight[base + j]);
-      v[j] = __bfloat162float(__float2bfloat16(v[j]));
+      for (int j = 0; j < 4; ++j) {
+        sum += v[j] * v[j];
+      }
+      sum = warp_reduce_sum(sum);
+      sum = __shfl_sync(0xffffffffu, sum, 0);
+      const float rms = rsqrtf(sum / static_cast<float>(head_dim) + eps);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        v[j] = __bfloat162float(__float2bfloat16(v[j] * rms));
+        v[j] *= wv[j];
+        v[j] = __bfloat162float(__float2bfloat16(v[j]));
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < ELEMS; ++j) {
+        sum += v[j] * v[j];
+      }
+      sum = warp_reduce_sum(sum);
+      sum = __shfl_sync(0xffffffffu, sum, 0);
+      const float rms = rsqrtf(sum / static_cast<float>(head_dim) + eps);
+#pragma unroll
+      for (int j = 0; j < ELEMS; ++j) {
+        v[j] = __bfloat162float(__float2bfloat16(v[j] * rms));
+        v[j] *= __bfloat162float(weight[base + j]);
+        v[j] = __bfloat162float(__float2bfloat16(v[j]));
+      }
     }
   }
 
@@ -154,7 +163,7 @@ __device__ __forceinline__ void norm_rope_head(
   }
 }
 
-template <int ELEMS, int WARPS>
+template <int ELEMS, int WARPS, bool NORM>
 __global__ void qk_norm_rope_kernel(
     __nv_bfloat16* __restrict__ q,
     __nv_bfloat16* __restrict__ k,
@@ -191,13 +200,13 @@ __global__ void qk_norm_rope_kernel(
     const int64_t off = static_cast<int64_t>(token) * q_token_stride +
                         static_cast<int64_t>(h) * head_dim;
     float out[ELEMS];
-    norm_rope_head<ELEMS>(q + off, q_weight, cs, head_dim, lane, eps, out);
+    norm_rope_head<ELEMS, NORM>(q + off, q_weight, cs, head_dim, lane, eps, out);
   } else {
     const int kh = h - num_q_heads;
     const int64_t off = static_cast<int64_t>(token) * k_token_stride +
                         static_cast<int64_t>(kh) * head_dim;
     float out[ELEMS];
-    norm_rope_head<ELEMS>(k + off, k_weight, cs, head_dim, lane, eps, out);
+    norm_rope_head<ELEMS, NORM>(k + off, k_weight, cs, head_dim, lane, eps, out);
 
     if (k_cache != nullptr) {
       const int slot = slot_mapping[token];
@@ -223,8 +232,13 @@ __global__ void qk_norm_rope_kernel(
   }
 }
 
-__device__ __forceinline__ float fast_silu(float x) {
-  return x / (1.0f + __expf(-x));
+__device__ __forceinline__ float silu_scalar(float x) {
+  // Match PyTorch's bf16 SiLU -> bf16 multiply path in the MoE baseline.
+  return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float silu_round_bf16(float x) {
+  return __bfloat162float(__float2bfloat16(silu_scalar(x)));
 }
 
 __global__ void silu_mul_kernel(
@@ -253,7 +267,8 @@ __global__ void silu_mul_kernel(
   for (int i = 0; i < 4; ++i) {
     const float2 gf = __bfloat1622float2(gp[i]);
     const float2 uf = __bfloat1622float2(up[i]);
-    res[i] = __floats2bfloat162_rn(fast_silu(gf.x) * uf.x, fast_silu(gf.y) * uf.y);
+    res[i] = __floats2bfloat162_rn(silu_round_bf16(gf.x) * uf.x,
+                                   silu_round_bf16(gf.y) * uf.y);
   }
   uint4 raw;
   __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(&raw);
@@ -277,13 +292,16 @@ void qk_norm_rope_impl(
     torch::Tensor* v,
     torch::Tensor* k_cache,
     torch::Tensor* v_cache,
-    torch::Tensor* slot_mapping) {
+    torch::Tensor* slot_mapping,
+    bool apply_norm) {
   TORCH_CHECK(q.is_cuda() && k.is_cuda(), "q/k must be CUDA");
   TORCH_CHECK(q.scalar_type() == torch::kBFloat16 && k.scalar_type() == torch::kBFloat16,
               "q/k must be bf16");
-  TORCH_CHECK(q_weight.scalar_type() == torch::kBFloat16 &&
-              k_weight.scalar_type() == torch::kBFloat16,
-              "norm weights must be bf16");
+  if (apply_norm) {
+    TORCH_CHECK(q_weight.scalar_type() == torch::kBFloat16 &&
+                k_weight.scalar_type() == torch::kBFloat16,
+                "norm weights must be bf16");
+  }
   TORCH_CHECK(cos_sin_cache.scalar_type() == torch::kFloat32,
               "cos_sin_cache must be fp32");
   TORCH_CHECK(cos_sin_cache.is_contiguous(), "cos_sin_cache must be contiguous");
@@ -297,8 +315,10 @@ void qk_norm_rope_impl(
   TORCH_CHECK(q.stride(1) == head_dim && k.stride(1) == head_dim,
               "q/k head stride mismatch");
   TORCH_CHECK(head_dim == 64 || head_dim == 128, "head_dim must be 64 or 128");
-  TORCH_CHECK(q_weight.numel() == head_dim && k_weight.numel() == head_dim,
-              "norm weight shape mismatch");
+  if (apply_norm) {
+    TORCH_CHECK(q_weight.numel() == head_dim && k_weight.numel() == head_dim,
+                "norm weight shape mismatch");
+  }
   TORCH_CHECK(positions.scalar_type() == torch::kInt64, "positions must be int64");
   TORCH_CHECK(positions.numel() == q.size(0), "positions size mismatch");
 
@@ -310,6 +330,10 @@ void qk_norm_rope_impl(
   const int num_k_heads = static_cast<int>(k.size(1));
   const int total_heads = num_q_heads + num_k_heads;
 
+  const __nv_bfloat16* q_weight_ptr =
+      apply_norm ? reinterpret_cast<const __nv_bfloat16*>(q_weight.data_ptr()) : nullptr;
+  const __nv_bfloat16* k_weight_ptr =
+      apply_norm ? reinterpret_cast<const __nv_bfloat16*>(k_weight.data_ptr()) : nullptr;
   const __nv_bfloat16* v_ptr = nullptr;
   __nv_bfloat16* k_cache_ptr = nullptr;
   __nv_bfloat16* v_cache_ptr = nullptr;
@@ -364,14 +388,15 @@ void qk_norm_rope_impl(
   }
   const int blocks_x = (total_heads + warps - 1) / warps;
 
-  auto launch = [&](auto elems_tag, auto warps_tag) {
+  auto launch = [&](auto elems_tag, auto warps_tag, auto norm_tag) {
     constexpr int ELEMS = decltype(elems_tag)::value;
     constexpr int WARPS = decltype(warps_tag)::value;
-    qk_norm_rope_kernel<ELEMS, WARPS><<<dim3(blocks_x, tokens), WARPS * 32, 0, stream>>>(
+    constexpr bool NORM = decltype(norm_tag)::value;
+    qk_norm_rope_kernel<ELEMS, WARPS, NORM><<<dim3(blocks_x, tokens), WARPS * 32, 0, stream>>>(
         reinterpret_cast<__nv_bfloat16*>(q.data_ptr()),
         reinterpret_cast<__nv_bfloat16*>(k.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(q_weight.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(k_weight.data_ptr()),
+        q_weight_ptr,
+        k_weight_ptr,
         cos_sin_cache.data_ptr<float>(),
         positions.data_ptr<int64_t>(),
         num_q_heads,
@@ -388,18 +413,26 @@ void qk_norm_rope_impl(
         static_cast<float>(eps));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   };
-  auto dispatch_warps = [&](auto elems_tag) {
+  auto dispatch_warps = [&](auto elems_tag, auto norm_tag) {
     switch (warps) {
-      case 1: launch(elems_tag, std::integral_constant<int, 1>{}); break;
-      case 2: launch(elems_tag, std::integral_constant<int, 2>{}); break;
-      case 4: launch(elems_tag, std::integral_constant<int, 4>{}); break;
-      default: launch(elems_tag, std::integral_constant<int, 8>{}); break;
+      case 1: launch(elems_tag, std::integral_constant<int, 1>{}, norm_tag); break;
+      case 2: launch(elems_tag, std::integral_constant<int, 2>{}, norm_tag); break;
+      case 4: launch(elems_tag, std::integral_constant<int, 4>{}, norm_tag); break;
+      default: launch(elems_tag, std::integral_constant<int, 8>{}, norm_tag); break;
     }
   };
-  if (head_dim == 128) {
-    dispatch_warps(std::integral_constant<int, 4>{});
+  if (apply_norm) {
+    if (head_dim == 128) {
+      dispatch_warps(std::integral_constant<int, 4>{}, std::true_type{});
+    } else {
+      dispatch_warps(std::integral_constant<int, 2>{}, std::true_type{});
+    }
   } else {
-    dispatch_warps(std::integral_constant<int, 2>{});
+    if (head_dim == 128) {
+      dispatch_warps(std::integral_constant<int, 4>{}, std::false_type{});
+    } else {
+      dispatch_warps(std::integral_constant<int, 2>{}, std::false_type{});
+    }
   }
 }
 
@@ -412,7 +445,7 @@ void qk_norm_rope(
     torch::Tensor positions,
     double eps) {
   qk_norm_rope_impl(q, k, q_weight, k_weight, cos_sin_cache, positions, eps,
-                    nullptr, nullptr, nullptr, nullptr);
+                    nullptr, nullptr, nullptr, nullptr, true);
 }
 
 void qk_norm_rope_kv(
@@ -428,7 +461,21 @@ void qk_norm_rope_kv(
     torch::Tensor v_cache,
     torch::Tensor slot_mapping) {
   qk_norm_rope_impl(q, k, q_weight, k_weight, cos_sin_cache, positions, eps,
-                    &v, &k_cache, &v_cache, &slot_mapping);
+                    &v, &k_cache, &v_cache, &slot_mapping, true);
+}
+
+void rope_kv(
+    torch::Tensor q,
+    torch::Tensor k,
+    torch::Tensor v,
+    torch::Tensor cos_sin_cache,
+    torch::Tensor positions,
+    torch::Tensor k_cache,
+    torch::Tensor v_cache,
+    torch::Tensor slot_mapping) {
+  qk_norm_rope_impl(q, k, torch::Tensor(), torch::Tensor(),
+                    cos_sin_cache, positions, 0.0,
+                    &v, &k_cache, &v_cache, &slot_mapping, false);
 }
 
 torch::Tensor silu_mul(torch::Tensor gate_up) {
@@ -464,6 +511,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("q_weight"), pybind11::arg("k_weight"),
         pybind11::arg("cos_sin_cache"), pybind11::arg("positions"),
         pybind11::arg("eps"));
+  m.def("rope_kv", &rope_kv,
+        "RoPE + paged KV write without q/k RMSNorm (Granite/Llama path)",
+        pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
+        pybind11::arg("cos_sin_cache"), pybind11::arg("positions"),
+        pybind11::arg("k_cache"), pybind11::arg("v_cache"),
+        pybind11::arg("slot_mapping"));
   m.def("qk_norm_rope_kv", &qk_norm_rope_kv,
         "q/k RMSNorm + RoPE + paged KV write (in place)",
         pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),

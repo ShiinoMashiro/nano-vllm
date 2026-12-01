@@ -18,7 +18,7 @@ def _build():
         name="a2p_p2a_a_p_cuda",
         sources=[str(ROOT / "csrc" / "a_p_fusion.cu")],
         build_directory=str(BUILD_DIR),
-        extra_cuda_cflags=["-O3", "--use_fast_math"],
+        extra_cuda_cflags=["-O3"],
         verbose=os.environ.get("A2P_P2A_VERBOSE", "0") == "1",
     )
 
@@ -71,6 +71,21 @@ def qk_norm_rope_kv(
         q, k, v, q_weight, k_weight, cos_sin_cache, positions,
         float(eps), k_cache, v_cache, slot_mapping,
     )
+    return q, k
+
+
+def rope_kv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+):
+    """RoPE + paged bf16 KV write, without q/k RMSNorm (Granite/Llama path)."""
+    _ext.rope_kv(q, k, v, cos_sin_cache, positions, k_cache, v_cache, slot_mapping)
     return q, k
 
 

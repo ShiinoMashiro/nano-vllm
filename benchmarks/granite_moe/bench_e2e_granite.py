@@ -12,6 +12,10 @@ sys.path.insert(0, str(ROOT))
 parser = argparse.ArgumentParser()
 parser.add_argument("--model", default="/home/yaojun/huggingface/granite-3.0-1b-a400m-instruct")
 parser.add_argument("--fused", action="store_true", help="use MoE A2P/P2A CUDA ops")
+parser.add_argument("--a", action="store_true", help="use fused A: RoPE + KV write")
+parser.add_argument("--p", action="store_true", help="use fused P: silu_mul on experts")
+parser.add_argument("--no-a-kv", action="store_true", help="disable fused KV write in A")
+parser.add_argument("--a-warps", type=int, default=4, choices=[1, 2, 4, 8])
 parser.add_argument("--graph", action="store_true", help="enable CUDA graph (baseline only)")
 parser.add_argument("--decode-tokens", type=int, default=128)
 parser.add_argument("--repeats", type=int, default=5)
@@ -23,6 +27,10 @@ parser.add_argument("--json", default="")
 args = parser.parse_args()
 
 os.environ["NANOVLLM_MOE_A2P"] = "1" if args.fused else "0"
+os.environ["NANOVLLM_A_FUSED"] = "1" if args.a else "0"
+os.environ["NANOVLLM_A_KV_FUSED"] = "0" if args.no_a_kv else "1"
+os.environ["NANOVLLM_P_FUSED"] = "1" if args.p else "0"
+os.environ["A2P_A_WARPS"] = str(args.a_warps)
 
 import torch  # noqa: E402
 from transformers import AutoTokenizer  # noqa: E402
@@ -57,6 +65,7 @@ def main():
     total_prompt_tokens = sum(len(ids) for ids in input_ids_list)
     print(
         f"mode={'fused' if args.fused else 'baseline'} graph={args.graph} "
+        f"a={args.a} p={args.p} a_kv={not args.no_a_kv} "
         f"prompts={args.num_prompts} prompt_tokens={total_prompt_tokens}"
     )
 
@@ -85,6 +94,9 @@ def main():
     result = {
         "mode": "fused" if args.fused else "baseline",
         "graph": args.graph,
+        "a": args.a,
+        "p": args.p,
+        "a_kv": not args.no_a_kv,
         "model": args.model,
         "num_prompts": args.num_prompts,
         "prompt_tokens": total_prompt_tokens,
