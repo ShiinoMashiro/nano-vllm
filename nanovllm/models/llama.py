@@ -1,3 +1,5 @@
+import os
+
 import torch
 from torch import nn
 import torch.distributed as dist
@@ -9,6 +11,13 @@ from nanovllm.layers.layernorm import RMSNorm
 from nanovllm.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from nanovllm.layers.rotary_embedding import get_rope
 from nanovllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
+from nanovllm.utils.context import get_context
+
+_USE_A_FUSED = os.getenv("NANOVLLM_A_FUSED", "0") == "1"
+_USE_A_KV_FUSED = os.getenv("NANOVLLM_A_KV_FUSED", "1") == "1"
+_USE_P_FUSED = os.getenv("NANOVLLM_P_FUSED", "0") == "1"
+if _USE_A_FUSED or _USE_P_FUSED:
+    from a2p_p2a.a_p_ops import rope_kv, silu_mul
 
 
 class LlamaAttention(nn.Module):
@@ -75,8 +84,29 @@ class LlamaAttention(nn.Module):
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
-        q, k = self.rotary_emb(positions, q, k)
-        o = self.attn(q, k, v)
+        kv_fused = False
+        if (_USE_A_FUSED and q.dtype == torch.bfloat16
+                and self.head_dim in (64, 128)):
+            context = get_context()
+            k_cache = self.attn.k_cache
+            v_cache = self.attn.v_cache
+            can_fuse_kv = (
+                _USE_A_KV_FUSED
+                and context.slot_mapping is not None
+                and context.slot_mapping.numel() == q.size(0)
+                and k_cache.numel() and v_cache.numel()
+                and k_cache.dtype == torch.bfloat16
+                and v_cache.dtype == torch.bfloat16
+            )
+            if can_fuse_kv:
+                rope_kv(q, k, v, self.rotary_emb.cos_sin_cache, positions,
+                        k_cache, v_cache, context.slot_mapping)
+                kv_fused = True
+            else:
+                q, k = self.rotary_emb(positions, q, k)
+        else:
+            q, k = self.rotary_emb(positions, q, k)
+        o = self.attn(q, k, v, store_kv=not kv_fused)
         output = self.o_proj(o.flatten(1, -1))
         return output
 
@@ -105,7 +135,10 @@ class LlamaMLP(nn.Module):
 
     def forward(self, x):
         gate_up = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if _USE_P_FUSED and gate_up.dtype == torch.bfloat16 and gate_up.size(-1) % 16 == 0:
+            x = silu_mul(gate_up)
+        else:
+            x = self.act_fn(gate_up)
         x = self.down_proj(x)
         return x
 

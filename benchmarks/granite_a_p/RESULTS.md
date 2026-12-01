@@ -28,7 +28,7 @@ P2A: combine + residual + next RMSNorm（已有 MoE kernel）
 - **P 的 MoE 激活是数值精确的，但性能是混合的**：A2P+P graph 20.03/6.883 ms；完整 A+P 两次 10 次中位数分别是 18.36/7.566 和 20.59/6.815 ms。P 没有稳定叠加收益，保留为可选组合算子，不写单体 kernel。
 - 完整图模式相对 A2P-only：prefill 26.28 → 18.36~20.59 ms（1.28~1.43×），decode 7.662 → 6.815~7.566 ms（1.01~1.12×）。
 - eager 完整路径：baseline 174.49/102.74 ms → A2P 29.12/18.52 ms → 完整 **14.90/12.20 ms**（5 次中位数）。完整相对 A2P 是 1.95×/1.52×，相对 baseline 是 11.71×/8.42×。
-- 正确性：68 个 pytest；完整路径的 greedy token 与 A2P 路径**完全一致**（2 prompts × 65 token）；A2P 与 baseline 前 46/63 个 token 一致，之后因 BF16 累加顺序分歧，与已有 A2P 报告一致，不是 A/P 引入的新错误。
+- 正确性：69 个 pytest；完整路径的 greedy token 与 A2P 路径**完全一致**（2 prompts × 65 token）；A2P 与 baseline 前 46/63 个 token 一致，之后因 BF16 累加顺序分歧，与已有 A2P 报告一致，不是 A/P 引入的新错误。
 
 ---
 
@@ -173,7 +173,7 @@ P 自身相对 A2P 看起来有收益，但和 A 叠加后不稳定：
 
 ### 3.1 单元测试
 
-`pytest -q tests/test_a2p_p2a_ops.py`：**68 passed**。
+`pytest -q tests/test_a2p_p2a_ops.py`：**69 passed**。
 
 - `rope_kv` 覆盖 Granite 的 D=64/128，q/k cache 写入与 eager reference 在 bf16 容差内；cache 的 k/v 行与参考一致；
 - P 的 `silu_mul` 在 Granite 形状上逐元素等于 PyTorch；

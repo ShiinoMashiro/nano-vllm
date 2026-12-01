@@ -198,3 +198,32 @@ def test_rope_kv_matches_reference(T, Hq, Hk, D):
         torch.testing.assert_close(k_cache[slot].view(Hk, D).float(), ref_k[t].float(),
                                    rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(v_cache[slot].view(Hk, D).float(), v[t].float())
+
+
+def test_rope_kv_llama3_scaling():
+    Hq, Hk, D, T = 32, 8, 64, 7
+    q, k = _make_qkv(T, Hq, Hk, D, seed=11)
+    v = torch.randn(T, Hk, D, device="cuda", dtype=torch.bfloat16)
+    rope = get_rope(
+        D, rotary_dim=D, max_position=4096, base=500000,
+        rope_scaling={
+            "rope_type": "llama3", "factor": 32.0,
+            "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 8192,
+        },
+    ).to("cuda")
+    pos = torch.arange(T, device="cuda", dtype=torch.int64)
+    cos_sin = rope.cos_sin_cache[pos]
+    cos, sin = cos_sin.chunk(2, dim=-1)
+    from nanovllm.layers.rotary_embedding import apply_rotary_emb
+    ref_q = apply_rotary_emb(q.clone(), cos, sin)
+    ref_k = apply_rotary_emb(k.clone(), cos, sin)
+    slots = torch.arange(T, device="cuda", dtype=torch.int32)
+    k_cache = torch.zeros(T, Hk * D, device="cuda", dtype=torch.bfloat16)
+    v_cache = torch.zeros(T, Hk * D, device="cuda", dtype=torch.bfloat16)
+    rope_kv(q, k, v, rope.cos_sin_cache, pos, k_cache, v_cache, slots)
+    torch.testing.assert_close(q.float(), ref_q.float(), rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(k.float(), ref_k.float(), rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(k_cache.view(T, Hk, D).float(), ref_k.float(),
+                               rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(v_cache.view(T, Hk, D).float(), v.float())

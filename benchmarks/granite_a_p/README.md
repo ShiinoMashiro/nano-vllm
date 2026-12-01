@@ -56,7 +56,7 @@ Full write-up: [`RESULTS.md`](RESULTS.md). Code: `d874311` on `feat/granite-a2p-
 cd nano-vllm
 export PATH=/home/yaojun/workspace/venv-vllm/bin:$PATH
 
-# 68 tests
+# 69 tests
 ../venv/bin/python -m pytest -q tests/test_a2p_p2a_ops.py
 
 # A2P-only graph reference

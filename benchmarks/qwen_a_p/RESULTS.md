@@ -24,7 +24,7 @@ P2A: combine/residual add + next RMSNorm(自研 dense kernel)
 - **完整方案在 CUDA Graph 下**（2 prompts、38 prompt tokens、64 decode、10 次中位数）：prefill **34.74 → 15.0 ms（约 2.32×）**，decode **9.048 → 8.40 ms/step（约 7.7%）**。
 - **完整方案在 eager 下**（2 prompts、32 decode、5 次中位数）：prefill **37.06 → 11.48 ms（3.23×）**，decode **33.65 → 10.43 ms/step（3.23×）**。
 - **P 不再做单体 kernel**：P 的 GPU 时间由 75.5 MB/token 的 GEMM 权重主导，activation kernel 只占 decode step 的约 0.5%；能做的只有 vectorization、2D grid 和去掉 eager 下的 torch.compile 调用，这些已经做了。再做 gate/up epilogue 融合或单体 MLP 的收益上限 <1%，风险和工程量不成比例，**到此为止，保留组合式 P**。
-- **正确性**：68 个 pytest 通过；Qwen greedy 输出在 A+KV、A+P+KV、完整四算子路径下都与 baseline 逐 token 一致（4 prompts × 32 token）。
+- **正确性**：69 个 pytest 通过；Qwen greedy 输出在 A+KV、A+P+KV、完整四算子路径下都与 baseline 逐 token 一致（4 prompts × 32 token）。
 
 ---
 
@@ -251,7 +251,7 @@ eager 收益比 graph 大，因为 prefill 和 decode 都没有 CUDA Graph：A�
 
 ## 4. 正确性
 
-- `pytest -q tests/test_a2p_p2a_ops.py`：**68 passed**；
+- `pytest -q tests/test_a2p_p2a_ops.py`：**69 passed**；
 - A 与 eager reference 的 bf16 max diff：小 T 为 0，大 T 约 `2e-3`（PyTorch reduction 顺序差异），`assert_close(atol=2e-2)` 通过；
 - P 与 PyTorch bf16 激活路径逐元素一致（测试形状 max diff 0）；
 - KV write 单测覆盖：2D/4D cache、`slot=-1`、未写行保持不变、q/k/v 真实 QKV stride；
@@ -292,7 +292,7 @@ P 仍有价值的地方：eager prefill 下替换 torch.compile 的 `SiluAndMul`
 cd /home/yaojun/workspace/nano-vllm
 export PATH=/home/yaojun/workspace/venv-vllm/bin:$PATH
 
-# 68 个单测
+# 69 个单测
 ../venv/bin/python -m pytest -q tests/test_a2p_p2a_ops.py
 
 # 完整四算子，graph
@@ -329,7 +329,7 @@ A2P_A_WARPS=4 ../venv/bin/python benchmarks/qwen_a_p/profile_qwen_ap.py \
 | `a2p_p2a/reference.py` | A/P reference |
 | `nanovllm/layers/attention.py` | `store_kv` 开关，避免 A 路径重复写 KV |
 | `nanovllm/models/qwen3.py` | Qwen A/P/KV/A2P 接入与开关 |
-| `tests/test_a2p_p2a_ops.py` | 68 个测试，含 KV cache/slot=-1/stride |
+| `tests/test_a2p_p2a_ops.py` | 69 个测试，含 KV cache/slot=-1/stride |
 | `benchmarks/qwen_a_p/` | 端到端、profile、Chrome trace、结果 |
 | `docs/A_P_FUSION_PLAN.md` | 设计、模型矩阵、调优模板 |
 
