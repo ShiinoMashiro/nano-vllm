@@ -47,7 +47,7 @@ A and A2P are token-exact vs baseline. P's custom activation matches eager
 rounding differs; the full path diverges at token 13 on one prompt. Keep P
 optional and off for strict token parity.
 
-Full write-up: [`RESULTS.md`](RESULTS.md).
+Full write-up: [`RESULTS.md`](RESULTS.md). Code: `047498b` on `feat/granite-a2p-p2a`.
 
 ## Commands
 

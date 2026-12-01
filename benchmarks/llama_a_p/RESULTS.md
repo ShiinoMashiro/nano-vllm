@@ -6,6 +6,7 @@
 > 结构：16 层、hidden 2048、32/8 heads、head_dim 64、无 q/k norm、intermediate 8192、Llama-3 RoPE scaling（factor 32）
 > 代码：`nano-vllm/a2p_p2a/csrc/a_p_fusion.cu`、`nanovllm/models/llama.py`、`nanovllm/layers/attention.py`
 > 基准：`nano-vllm/benchmarks/llama_a_p/`
+> 代码提交：`047498b`
 
 ---
 
